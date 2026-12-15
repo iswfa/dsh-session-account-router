@@ -1,0 +1,69 @@
+{
+  "name": "dsh-session-account-router",
+  "version": "0.3.2",
+  "type": "module",
+  "description": "为 DeepSeek Harness 的每个会话固定一个 WorkBuddy 账号：会话之间互不干扰，绑定后该会话所有请求串行走同一账号，不随全局账号池排程漂移。依赖 dsh-connect-workbuddy，不修改它的任何代码。",
+  "license": "MIT",
+  "author": {
+    "name": "李星星",
+    "url": "https://dabangui.com"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "workbuddy",
+    "codebuddy",
+    "session",
+    "account",
+    "account-router",
+    "account-binding",
+    "multi-account",
+    "account-pool",
+    "session-account",
+    "model-provider",
+    "credits",
+    "quota",
+    "积分",
+    "账号",
+    "会话"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "tools/affinity-report.mjs"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.1-rc.1 <0.4.0-0"
+  },
+  "peerDependencies": {
+    "dsh-connect-workbuddy": ">=5.21.0"
+  },
+  "peerDependenciesMeta": {
+    "dsh-connect-workbuddy": {
+      "optional": false
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "homepage": "https://www.dabangui.com/skill/dsh-session-account-router/"
+}

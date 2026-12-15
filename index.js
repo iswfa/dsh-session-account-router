@@ -1,0 +1,958 @@
+/**
+ * dsh-session-account-router —— host 半包（并发版，自足插件）。
+ *
+ * 会话级账号绑定 + 真并发计费。零补丁：全部基于 workbuddy 官方导出的类。
+ *
+ * 架构：
+ *
+ *   账本  $DSH_HOME/session-accounts.cn.json  { sessionId → accountId }
+ *
+ *   每个绑定账号一套独立栈（懒建）：
+ *     WorkBuddyCredentialStore + selectAccount(id)  ← 固定记这个账号
+ *     WorkBuddyUpstreamClient + WorkBuddyCatalog
+ *     createWorkBuddyShim（独立本地网关）+ createWorkBuddyAdapter
+ *     ← 栈不注册进模型选择器：takeover 直接拦截 workbuddy 请求
+ *
+ *   路由（llm/stream 瀑布，同步监听器）：瀑布契约 = 最外层监听器的返回值就是
+ *   本次请求的 stream。绑定会话的请求 → 直接返回该账号栈的 stream（完全接管，
+ *   绕过默认 workbuddy 路径）；未绑定 → next() 走全局池。每条请求独立，
+ *   并行会话互不干扰。
+ *
+ *   自测路由 /selftest：不依赖宿主 UI，直接通过指定账号栈发一条真实小请求，
+ *   返回实际服务的账号与响应片段——用于部署后的端到端自验。
+ */
+
+import { readFile, writeFile, mkdir, rename } from "node:fs/promises";
+import { join } from "node:path";
+import { homedir } from "node:os";
+import { randomBytes, createHash } from "node:crypto";
+import { readdirSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+
+// Bare specifiers inside workbuddy's isolated pnpm layout do not resolve from
+// our module URL, so we resolve it the way the host does.
+const requireFromHere = createRequire(import.meta.url);
+
+const STATE_FILENAME = "session-accounts.cn.json";
+const STATE_VERSION = 2;
+const REGION = "cn";
+const PROVIDER_PREFIX = "workbuddy-acct-";
+
+function dshHome() {
+	const fromEnv = process.env.DSH_HOME;
+	if (fromEnv !== undefined && fromEnv.trim() !== "") return fromEnv.trim();
+	return join(homedir(), ".dsh");
+}
+
+function statePath() {
+	return join(dshHome(), STATE_FILENAME);
+}
+
+/**
+ * Locate the installed `dsh-connect-workbuddy` entry.
+ *
+ * This router does not bundle workbuddy and does not patch it — it imports the
+ * classes that package already exports. So the path has to be discovered
+ * rather than hardcoded: the profile directory is not necessarily called
+ * `desktop`, and a published install may sit under any profile name.
+ *
+ * Order:
+ *   1. `DSH_WORKBUDDY_PATH` — an explicit escape hatch (tests, unusual layouts).
+ *   2. Bare `require.resolve` — works when this package is installed as a
+ *      sibling inside the same profile's node_modules.
+ *   3. Every `$DSH_HOME/profiles/<name>/node_modules/dsh-connect-workbuddy`
+ *      that actually exists.
+ *
+ * Returns the first candidate that resolves to a readable file, or undefined.
+ * Callers treat undefined as "workbuddy is not installed" and say so, rather
+ * than throwing a path error that hides the real reason.
+ */
+function workbuddyPath() {
+	const explicit = process.env.DSH_WORKBUDDY_PATH;
+	if (typeof explicit === "string" && explicit.trim() !== "") {
+		const trimmed = explicit.trim();
+		try {
+			if (statSync(trimmed).isFile()) return trimmed;
+		} catch {}
+		return undefined;
+	}
+	// 2. sibling install (the normal case for a profile-installed plugin)
+	try {
+		return requireFromHere.resolve("dsh-connect-workbuddy/lib/index.js");
+	} catch {}
+	// 3. scan profiles
+	try {
+		const profilesRoot = join(dshHome(), "profiles");
+		for (const name of readdirSync(profilesRoot)) {
+			const candidate = join(profilesRoot, name, "node_modules", "dsh-connect-workbuddy", "lib", "index.js");
+			try {
+				if (statSync(candidate).isFile()) return candidate;
+			} catch {}
+		}
+	} catch {}
+	return undefined;
+}
+
+function emptyState() {
+	return { version: STATE_VERSION, updatedAtMs: 0, bindings: {}, facts: {} };
+}
+
+function coerceState(parsed) {
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+	const doc = parsed;
+	if (doc.version !== STATE_VERSION && doc.version !== 1) return undefined;
+	const bindings = {};
+	const raw = typeof doc.bindings === "object" && doc.bindings !== null && !Array.isArray(doc.bindings) ? doc.bindings : {};
+	for (const [key, value] of Object.entries(raw)) {
+		if (typeof key !== "string" || key === "" || typeof value !== "string") continue;
+		// Real sessions are `session-<uuid>`; anything else is a stale/foreign
+		// key (e.g. a leftover "par-X") that would never match a live session.
+		if (!/^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(key)) continue;
+		if (value !== "" && !/^[0-9a-f]{24}$/.test(value)) continue;
+		bindings[key] = value;
+	}
+	const facts = {};
+	const rawFacts = typeof doc.facts === "object" && doc.facts !== null && !Array.isArray(doc.facts) ? doc.facts : {};
+	for (const [key, value] of Object.entries(rawFacts)) {
+		if (typeof key !== "string" || key === "") continue;
+		if (!/^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(key)) continue;
+		if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
+		if (typeof value.accountId !== "string" || !/^[0-9a-f]{24}$/.test(value.accountId)) continue;
+		facts[key] = { accountId: value.accountId, atMs: typeof value.atMs === "number" ? value.atMs : 0 };
+	}
+	// Log: validate, then keep only the LATEST entry per (accountId, model) so
+	// the same invariant appendRoutingLog enforces also holds for data written
+	// before that rule existed.
+	const kept = [];
+	if (Array.isArray(doc.log)) {
+		for (const entry of doc.log) {
+			if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+			kept.push(entry);
+		}
+	}
+	const byKey = new Map();
+	for (const entry of kept) {
+		const key = `${entry.accountId ?? ""}\u0000${entry.model ?? ""}`;
+		byKey.set(key, entry);
+	}
+	const log = [...byKey.values()].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)).slice(-200);
+	return { version: STATE_VERSION, updatedAtMs: typeof doc.updatedAtMs === "number" ? doc.updatedAtMs : 0, bindings, facts, log };
+}
+
+async function readState() {
+	try {
+		const state = coerceState(JSON.parse(await readFile(statePath(), "utf8")));
+		return state ?? emptyState();
+	} catch {
+		return emptyState();
+	}
+}
+
+const LOG_LIMIT = 200;
+
+/**
+ * Read every failure the panel should show, from BOTH sources, grouped BY
+ * ACCOUNT.
+ *
+ * 1. The official plugin's probe store (`.workbuddy-pool.<region>.json`) — the
+ *    requests that went through the official path. One probe per account.
+ * 2. This router's own ledger `log` — the requests a bound session sent through
+ *    one of our per-account stacks, which the official plugin never saw. One
+ *    entry per (account, model).
+ *
+ * WHY GROUPED. An account is the unit a user thinks in and the unit the cache
+ * is partitioned by; a model is a detail of *which* request failed. Listing
+ * (account, model) pairs flat produced the same account four times in the old
+ * panel, which read as four separate problem accounts. The panel renders one
+ * row per account and expands to the per-model detail only when there is more
+ * than one distinct model.
+ *
+ * DEDUPLICATION. Same (account, model) from both sources keeps only the newer
+ * record — a failure from three weeks ago next to today's is noise, not a
+ * ledger. The official store is already one-probe-per-account, so the collapse
+ * mainly merges a probe with our own record of the same failure.
+ *
+ * @returns one record per account that has any failure, newest activity first:
+ *   `{ accountId, accountName, atMs, failures: [{ modelId, outcome, atMs,
+ *      retryAtMs, message, source }] }` with `failures` newest first.
+ */
+async function readUpstreamFailures() {
+	// (accountId, modelId) -> record
+	const byAccountModel = new Map();
+	const nameOf = new Map();
+
+	const add = (record) => {
+		const accountId = record.accountId;
+		if (accountId === "") return;
+		const modelId = record.modelId || "";
+		const key = `${accountId}\u0000${modelId}`;
+		const prev = byAccountModel.get(key);
+		// Keep the newest observation of this exact (account, model).
+		if (prev === undefined || record.atMs >= prev.atMs) byAccountModel.set(key, record);
+		// A named record wins over an unnamed one for the same account.
+		if (record.accountName !== "") nameOf.set(accountId, record.accountName);
+	};
+
+	// --- source 1: the official plugin's pool store ---
+	const path = join(dshHome(), `.workbuddy-pool.${REGION}.json`);
+	let probes = {};
+	try {
+		const parsed = JSON.parse(await readFile(path, "utf8"));
+		probes = parsed !== null && typeof parsed === "object" && parsed.probes !== null && typeof parsed.probes === "object" ? parsed.probes : {};
+	} catch {
+		probes = {};
+	}
+	for (const [accountId, value] of Object.entries(probes)) {
+		if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
+		const outcome = typeof value.outcome === "string" ? value.outcome : "";
+		// `ok` is not a failure; anything else the upstream recorded is shown as-is.
+		if (outcome === "" || outcome === "ok") continue;
+		add({
+			accountId,
+			accountName: typeof value.accountName === "string" ? value.accountName : "",
+			outcome,
+			atMs: typeof value.atMs === "number" ? value.atMs : 0,
+			retryAtMs: typeof value.retryAtMs === "number" ? value.retryAtMs : undefined,
+			modelId: typeof value.modelId === "string" ? value.modelId : "",
+			message: typeof value.message === "string" ? value.message.slice(0, 300) : "",
+			source: typeof value.source === "string" ? value.source : "",
+		});
+	}
+
+	// --- source 2: our own ledger (bound sessions never reach the official plugin) ---
+	const state = await readState();
+	for (const entry of Array.isArray(state.log) ? state.log : []) {
+		if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+		const outcome = typeof entry.outcome === "string" ? entry.outcome : "";
+		if (outcome === "") continue;
+		add({
+			accountId: typeof entry.accountId === "string" ? entry.accountId : "",
+			accountName: typeof entry.accountName === "string" ? entry.accountName : "",
+			outcome,
+			atMs: typeof entry.at === "number" ? entry.at : 0,
+			retryAtMs: typeof entry.retryAtMs === "number" ? entry.retryAtMs : undefined,
+			modelId: typeof entry.model === "string" ? entry.model : "",
+			message: typeof entry.message === "string" ? entry.message.slice(0, 300) : "",
+			source: typeof entry.source === "string" ? entry.source : "router",
+		});
+	}
+
+	// --- fold into one row per account ---
+	const accounts = new Map();
+	for (const record of byAccountModel.values()) {
+		const row = accounts.get(record.accountId);
+		if (row === undefined) {
+			accounts.set(record.accountId, {
+				accountId: record.accountId,
+				accountName: record.accountName,
+				atMs: record.atMs,
+				failures: [record],
+			});
+		} else {
+			row.failures.push(record);
+			if (record.atMs > row.atMs) row.atMs = record.atMs;
+			if (row.accountName === "" && record.accountName !== "") row.accountName = record.accountName;
+		}
+	}
+
+	const out = [...accounts.values()];
+	for (const row of out) {
+		row.failures.sort((a, b) => b.atMs - a.atMs);
+		if (row.accountName === "" && nameOf.has(row.accountId)) row.accountName = nameOf.get(row.accountId);
+	}
+	out.sort((a, b) => b.atMs - a.atMs);
+	return out;
+}
+
+/**
+ * Record one failure OUR stacks saw, into the ledger.
+ *
+ * Responsibility 2 is "record and show the errors the official plugin received".
+ * A bound session's request never reaches the official plugin: this router hands
+ * it to a per-account stack with its own shim, so the official probe file stays
+ * silent about it and the panel would only ever show the unbound traffic. This
+ * is the write side of that job, using the official callback's own shape
+ * `(accountId, { status, kind, message, modelId? })`.
+ *
+ * `kind` is stored as `outcome` so both sources render through one code path;
+ * `source: "router"` marks who saw it. Dedup is by account+model in
+ * {@link appendRoutingLog}, so a flapping model keeps only its latest failure.
+ */
+async function recordAccountFailure(accountId, failure) {
+	if (typeof accountId !== "string" || accountId === "") return;
+	if (failure === null || typeof failure !== "object") return;
+	const kind = typeof failure.kind === "string" ? failure.kind : "";
+	const message = typeof failure.message === "string" ? failure.message : "";
+	// A success outcome is not a failure; the official callback never sends one,
+	// but the guard keeps the ledger honest if a future shape does.
+	if (kind === "" || kind === "ok") return;
+	const state = await readState();
+	await appendRoutingLog(state, {
+		at: Date.now(),
+		sessionId: "",
+		accountId,
+		model: typeof failure.modelId === "string" ? failure.modelId : "",
+		// `outcome` stays the bare kind so the panel's existing mapping
+		// (rate-limited → 限流, server → 上游异常 …) keeps working; the HTTP
+		// status and upstream text ride along in `message`, which the row
+		// already shows as its tooltip.
+		outcome: kind,
+		message: `${typeof failure.status === "number" ? `${failure.status} ` : ""}${message}`.trim().slice(0, 300),
+		source: "router",
+	});
+}
+
+/** Append one routing record to the ledger's bounded log. */
+async function appendRoutingLog(state, entry) {
+	const log = Array.isArray(state.log) ? state.log : [];
+	// Dedup key = accountId + model: a failing model keeps only its LATEST
+	// record, so the ledger is bounded by (accounts × models) instead of
+	// growing with every request.
+	const key = `${entry.accountId ?? ""}\u0000${entry.model ?? ""}`;
+	for (let i = log.length - 1; i >= 0; i -= 1) {
+		const prev = log[i];
+		if (prev !== null && typeof prev === "object" && `${prev.accountId ?? ""}\u0000${prev.model ?? ""}` === key) {
+			log.splice(i, 1);
+		}
+	}
+	log.push(entry);
+	while (log.length > LOG_LIMIT) log.shift();
+	state.log = log;
+	await writeState(state);
+}
+
+async function writeState(state) {
+	const path = statePath();
+	const tmp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
+	await mkdir(dshHome(), { recursive: true });
+	await writeFile(tmp, `${JSON.stringify({ ...state, updatedAtMs: Date.now() }, null, 2)}\n`, "utf8");
+	await rename(tmp, path);
+}
+
+function loopbackOk(req, res) {
+	const host = typeof req.headers.host === "string" ? req.headers.host : "";
+	if (!/^127\.0\.0\.1(:|$)|^localhost(:|$)|^\[::1\](:|$)/.test(host)) {
+		res.writeHead(403, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ ok: false, error: "host-not-trusted" }));
+		return false;
+	}
+	const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+	if (origin !== "" && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin)) {
+		res.writeHead(403, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ ok: false, error: "origin-not-trusted" }));
+		return false;
+	}
+	return true;
+}
+
+async function readBody(req, limit = 65536) {
+	let body = "";
+	for await (const chunk of req) body += chunk;
+	if (body.length > limit) throw new Error("body too large");
+	const parsed = JSON.parse(body);
+	return typeof parsed === "object" && parsed !== null ? parsed : {};
+}
+
+/** Same id math as workbuddy's vault: sha256("workbuddy\0" + uin/uid)[:24]. */
+function accountIdOfCredential(credential) {
+	const stable = credential?.uin ?? credential?.uid ?? credential?.nickname ?? "unknown";
+	return createHash("sha256").update(`workbuddy\0${stable}`).digest("hex").slice(0, 24);
+}
+
+export const name = "dsh-session-account-router";
+
+/** The port the workbuddy routes live on (same web server as our routes). */
+const webPortRef = { port: undefined };
+
+export function apply(ctx) {
+	/** Per-account stacks: accountId → { provider, adapter, store, release }. */
+	const stacks = new Map();
+	const building = new Map();
+	// Per-account memory of the last `X-Conversation-ID` we saw, so a flip can
+	// be reported the moment it happens instead of being reconstructed later.
+	const lastAffinityKey = new Map();
+
+	const providerIdFor = (accountId) => PROVIDER_PREFIX + accountId;
+
+	/**
+	 * Seed a per-account catalog from the MAIN workbuddy provider's live model
+	 * list (the usage route's `models` array — same entries the main adapter
+	 * serves). Without this, the per-account catalog only has the built-in
+	 * fallback (missing glm-5.3-flash / hy4flash etc.) and prepareCall fails
+	 * for any model the session actually uses.
+	 */
+	const seedCatalogFromMain = async (catalog) => {
+		if (webPortRef.port === undefined) return false;
+		try {
+			const res = await fetch(`http://127.0.0.1:${webPortRef.port}/plugins/dsh-connect-workbuddy/usage?region=${REGION}&detail=fast`);
+			const doc = await res.json();
+			const models = Array.isArray(doc.models) ? doc.models : [];
+			if (models.length === 0) return false;
+			const entries = models.map((model) => ({
+				id: model.id,
+				name: model.name,
+				contextWindow: model.contextWindow,
+				nativeContextWindow: model.nativeContextWindow,
+				maxTokens: model.maxTokens,
+				creditMultiplier: typeof model.creditMultiplier === "number" ? model.creditMultiplier : 0,
+				supportsImages: model.supportsImages === true,
+				// workBuddyModelInput() reads `multimodal` (not supportsImages)
+				// to build the pi-ai `input` array — the main provider's model
+				// projection sets multimodal from supportsImages.
+				multimodal: model.supportsImages === true,
+				reasoning: model.reasoning,
+				supportsToolCall: model.supportsToolCall !== false,
+			}));
+			catalog.set(entries, "derived");
+			return true;
+		} catch (error) {
+			ctx.logger.warn("dsh-session-account-router: catalog seed failed", error);
+			return false;
+		}
+	};
+
+	/** Build one full per-account stack from workbuddy's exported classes. */
+	// The installed package resolves via createRequire from OUR module URL:
+	// pnpm's isolated layout doesn't put workbuddy in our package's dep graph,
+	// so a bare specifier fails. Resolve it the way the host does.
+	const buildStack = async (accountId) => {
+		const entry = workbuddyPath();
+		const missingEntry = entry === undefined;
+		const workbuddy = missingEntry ? {} : requireFromHere(entry);
+		const wbKeys = Object.keys(workbuddy ?? {}).slice(0, 40);
+		const pick = (name) => {
+			const v = workbuddy?.[name];
+			if (v !== void 0) return v;
+			// interop shapes: { default: {...} } or { mod: {...} }
+			const d = workbuddy?.default;
+			if (d !== void 0 && typeof d === "object" && d[name] !== void 0) return d[name];
+			return void 0;
+		};
+		const WorkBuddyCredentialStore = pick("WorkBuddyCredentialStore");
+		const WorkBuddyUpstreamClient = pick("WorkBuddyUpstreamClient");
+		const WorkBuddyCatalog = pick("WorkBuddyCatalog");
+		const createWorkBuddyAdapter = pick("createWorkBuddyAdapter");
+		const createWorkBuddyShim = pick("createWorkBuddyShim");
+		// The affinity key the shim puts on every upstream request as
+		// `X-Conversation-ID`. Exported by the official package, so we can
+		// compute the SAME value it will send instead of guessing.
+		const deriveStableConversationId = pick("deriveStableConversationId");
+		const missing = missingEntry
+			? ["dsh-connect-workbuddy（未安装，或 DSH_WORKBUDDY_PATH / profile 布局不可见）"]
+			: [WorkBuddyCredentialStore, WorkBuddyUpstreamClient, WorkBuddyCatalog, createWorkBuddyAdapter, createWorkBuddyShim]
+				.map((v, i) => (v === void 0 ? ["WorkBuddyCredentialStore", "WorkBuddyUpstreamClient", "WorkBuddyCatalog", "createWorkBuddyAdapter", "createWorkBuddyShim"][i] : null))
+				.filter(Boolean);
+		if (missingEntry) {
+			// Fail here with the real reason rather than at `new Undefined(...)`.
+			throw new Error(
+				"dsh-session-account-router: 找不到 dsh-connect-workbuddy。请先安装它，或设置 DSH_WORKBUDDY_PATH 指向它的 lib/index.js",
+			);
+		}
+
+		const provider = providerIdFor(accountId);
+		let client;
+		const store = new WorkBuddyCredentialStore({
+			region: REGION,
+			refresh: (credential) => client.refreshToken(credential),
+		});
+		client = new WorkBuddyUpstreamClient((message) => {
+			ctx.logger.warn(`dsh-session-account-router[${accountId.slice(0, 8)}]: ${message}`);
+		}, {
+			// MUST match the official plugin's default (`stableConversationId`
+			// defaults to true there). With this false/absent the shim takes the
+			// `stableConversationId === true ? deriveStableConversationId(body)
+			// : undefined` branch in `conversationHeaders`, which falls back to
+			// `id()` — a FRESH RANDOM UUID per request. The upstream partitions
+			// its prompt cache by that key, so a fresh key each request makes the
+			// same conversation drift between cache shards: the prefix is
+			// byte-identical, yet one request reads 560k tokens of cache and the
+			// next only the system prompt. That is exactly the alternating
+			// low-hit pattern this router used to show while the official path
+			// did not.
+			stableConversationId: true,
+		}, {});
+		const catalog = new WorkBuddyCatalog(REGION);
+		await seedCatalogFromMain(catalog);
+		const shim = createWorkBuddyShim({
+			store,
+			client,
+			catalog,
+			logger: ctx.logger,
+			// Responsibility 2: record what the upstream refused, for the panel.
+			// Our stacks carry their own shim, so the official plugin's probe
+			// file (`.workbuddy-pool.<region>.json`) never sees these failures —
+			// the panel would show only the requests that happened to go through
+			// the official path. The callback shape is the official one:
+			// (accountId, { status, kind, message, modelId? }).
+			onAccountFailure: (failedAccountId, failure) => {
+				void recordAccountFailure(failedAccountId, failure).catch((error) => {
+					ctx.logger.warn("dsh-session-account-router: recording an account failure failed", error);
+				});
+			},
+			// Diagnostic (read-only): log the affinity key the shim is about to
+			// send for this exact body, plus its size. `X-Conversation-ID` is
+			// derived from the PREPARED body, so this is the only place the
+			// value can be observed without touching the official code. A body
+			// whose key flips is what makes the upstream treat a long
+			// conversation as new — that is the thing we are chasing.
+			// Never throws out of here: `prepareChatBody` already ran and the
+			// request is forwarded regardless of what this does.
+			onRequestBody: (body) => {
+				if (deriveStableConversationId === void 0) return;
+				try {
+					const key = deriveStableConversationId(body);
+					const short = key === void 0 ? "none" : String(key).slice(0, 8);
+					const bytes = Buffer.byteLength(body, "utf8");
+					const prev = lastAffinityKey.get(accountId);
+					lastAffinityKey.set(accountId, short);
+					// A flip is the event we are hunting: the upstream keys its
+					// prompt cache by this value, so a change mid-conversation
+					// means the whole history is billed as new. Mark it loudly
+					// so `router-listener.log` alone answers the question.
+					const flipped = prev !== void 0 && prev !== short;
+					void appendListen(
+						`affinity account=${accountId.slice(0, 8)} key=${short} bodyBytes=${bytes} stable=1` +
+						(flipped ? ` KEY-CHANGED from=${prev}` : ""),
+					);
+				} catch (error) {
+					ctx.logger.warn("dsh-session-account-router: affinity log failed", error);
+				}
+			},
+		});
+		await shim.ready;
+		const adapter = createWorkBuddyAdapter({
+			shim,
+			store,
+			catalog,
+			provider,
+			displayName: "WorkBuddy·会话绑定",
+			resolveAttachments,
+		});
+		const adapterInstance = adapter.adapter;
+		// Internal-only stack: NOT registered as a selectable provider — the
+		// takeover routing intercepts 'workbuddy' requests directly, so exposing
+		// it in the model picker would only add clutter.
+		store.selectAccount(accountId);
+		return { provider, adapter: adapterInstance, invalidate: adapter.invalidate, store, release: () => {}, keys: wbKeys, missing, preparedCalls: new Map() };
+	};
+
+	const resolveAttachments = () => {
+		try {
+			return ctx.get("attachments");
+		} catch (error) {
+			return undefined;
+		}
+	};
+	// NOTE: resolveAttachments is called at REQUEST time inside the takeover
+	// generator — by then the attachments service is up. It is deliberately
+	// NOT a startup inject: that deadlocked host startup when web auth had
+	// not completed (attachments service absent until then).
+
+	const stackFor = async (accountId) => {
+		const existing = stacks.get(accountId);
+		if (existing !== undefined) return existing;
+		const inFlight = building.get(accountId);
+		if (inFlight !== undefined) return inFlight;
+		const promise = buildStack(accountId).then((stack) => {
+			stacks.set(accountId, stack);
+			building.delete(accountId);
+			return stack;
+		}).catch((error) => {
+			building.delete(accountId);
+			throw error;
+		});
+		building.set(accountId, promise);
+		return promise;
+	};
+
+	/** Warm the binding index for the SYNC llm/stream listener. */
+	const listenLog = join(dshHome(), "router-listener.log");
+	const appendListen = (line) => {
+		void (async () => {
+			try {
+				await (await import("node:fs/promises")).appendFile(listenLog, `${Date.now()} ${line}\n`);
+			} catch {}
+		})();
+	};
+	const bindingIndex = new Map();
+	const refreshIndex = async () => {
+		try {
+			const state = await readState();
+			const next = new Map(Object.entries(state.bindings));
+			bindingIndex.clear();
+			for (const [key, value] of next) bindingIndex.set(key, value);
+		} catch (error) {
+			ctx.logger.warn("dsh-session-account-router: binding index refresh failed", error);
+		}
+	};
+	void refreshIndex();
+	const indexTimer = setInterval(() => void refreshIndex(), 10000);
+	ctx.effect(() => () => clearInterval(indexTimer));
+
+	/** Prebuild stacks for all bound accounts so the first bound request routes. */
+	const ensureStacks = async () => {
+		try {
+			const state = await readState();
+			const ids = [...new Set(Object.values(state.bindings))];
+			for (const accountId of ids) {
+				if (typeof accountId !== "string" || accountId === "" || stacks.has(accountId) || building.has(accountId)) continue;
+				void stackFor(accountId).catch((error) => {
+					ctx.logger.warn("dsh-session-account-router: stack build failed for " + accountId.slice(0, 8), error);
+				});
+			}
+		} catch (error) {
+			ctx.logger.warn("dsh-session-account-router: ensureStacks failed", error);
+		}
+	};
+	void ensureStacks();
+	const stackTimer = setInterval(() => void ensureStacks(), 15000);
+	ctx.effect(() => () => clearInterval(stackTimer));
+
+	/**
+	 * The routing waterfall: SYNC listener. For a bound session, TAKE OVER the
+	 * request by returning the per-account stack's stream (the waterfall's
+	 * outermost listener return value IS the request's stream — bypassing the
+	 * default workbuddy path entirely). Unbound sessions: next() → global pool.
+	 * Each request is independent: parallel sessions cannot interfere.
+	 */
+	ctx.on("llm/stream", (options, next) => {
+		void (async () => {
+			try {
+				const fs = await import("node:fs/promises");
+				await fs.appendFile(join(dshHome(), "router-listener.log"), `${Date.now()} provider=${options?.provider} model=${options?.model} sessionId=${options?.sessionId ?? "NONE"}
+`);
+			} catch {}
+		})();
+		const sessionId = typeof options?.sessionId === "string" ? options.sessionId : "";
+		if (sessionId === "" || options?.provider !== "workbuddy") return next();
+		const bound = bindingIndex.get(sessionId);
+		if (bound === undefined || bound === "") {
+			void appendListen(`fallback: no binding for ${sessionId.slice(0, 16)}`);
+			return next();
+		}
+		// Resolve the bound account's stack. If it is still building because the
+		// user chose the pill and messaged immediately, AWAIT it inside the
+		// generator rather than falling back to the global pool — a silent pool
+		// fallback would bill a different account than the pill displays.
+		let stack = stacks.get(bound);
+		const stackPromise = stack !== undefined
+			? Promise.resolve(stack)
+			: stackFor(bound).catch((error) => {
+				ctx.logger.warn("dsh-session-account-router: stack build failed for " + bound.slice(0, 8), error);
+				return undefined;
+			});
+		const modelKey = typeof options?.model === "string" ? options.model : "";
+
+		// TAKE OVER: return our own async generator. The host iterates it with
+		// for-await. All async preparation happens inside the generator so a
+		// bound session NEVER falls through to the global pool.
+		const routed = (async function* () {
+			stack = await stackPromise;
+			if (stack === undefined) {
+				const failure = `会话绑定的账号栈无法就绪（${bound.slice(0, 8)}）`;
+				void appendListen(`error: ${failure}`);
+				throw new Error(failure);
+			}
+			if (modelKey !== "" && !stack.preparedCalls.has(modelKey)) {
+				stack.preparedCalls.set(modelKey, stack.adapter.prepareCall(stack.provider, modelKey, undefined).catch(async (error) => {
+					stack.preparedCalls.delete(modelKey);
+					const reason = String(error instanceof Error ? error.message : error).slice(0, 160);
+					ctx.logger.warn("dsh-session-account-router: prepareCall failed for " + modelKey, error);
+					try {
+						const s = await readState();
+						s.facts[sessionId] = { accountId: bound, atMs: Date.now(), lastError: reason };
+						await appendRoutingLog(s, {
+							at: Date.now(),
+							sessionId,
+							accountId: bound,
+							model: modelKey,
+							outcome: `rejected: ${reason}`,
+						});
+					} catch {}
+					return undefined;
+				}));
+			}
+			const prepared = modelKey !== "" ? stack.preparedCalls.get(modelKey) : undefined;
+			let call = prepared !== undefined ? await prepared : undefined;
+			if (call === undefined || call === null || typeof call.stream !== "function") {
+				// NO silent pool fallback: a bound session that cannot serve
+				// fails loudly — silent account switching is worse than an error.
+				const message = `会话绑定的账号栈无法服务模型 ${options?.model}（栈未就绪）`;
+				void appendListen(`error: ${message}`);
+				throw new Error(message);
+			}
+			// Hand the request to the bound account's adapter UNCHANGED apart from
+			// the provider id. Never rewrite messages here: any per-request edit
+			// makes the prefix differ from the previous request, which invalidates
+			// the provider's prefix cache for the whole conversation.
+			const requestOptions = {
+				...options,
+				provider: stack.provider,
+			};
+			// Drive the bound account's stream MANUALLY so we only commit the
+			// fact after the upstream ACCEPTS the request (first chunk).
+			const upstream = call.stream(requestOptions);
+			let firstChunk = undefined;
+			try {
+				firstChunk = await upstream.next();
+			} catch (error) {
+				// An image-budget failure is NOT an account problem: the host's
+				// dsh-compaction-image-offload owns it. Hand it back in the shape
+				// the host's own adapter boundary produces (a terminal finish
+				// chunk carrying code + offloadImages) so that waterfall can
+				// offload the oldest images and retry. Do not record it here.
+				const carried = error !== null && typeof error === "object" ? error.failure : undefined;
+				if (carried !== undefined && carried !== null && carried.code === "IMAGE_OFFLOAD_REQUIRED") {
+					void appendListen(`offload-required: ${String(carried.message ?? "").slice(0, 120)}`);
+					yield { type: "finish", reason: { kind: "error", failure: carried } };
+					return;
+				}
+				const raw = String(error instanceof Error ? error.message : error).slice(0, 200);
+				void appendListen(`error: ${raw}`);
+				ctx.logger.warn("dsh-session-account-router: bound account rejected the request", error);
+				// Do NOT classify or store this failure: the upstream plugin records
+				// its own live-request failures into its pool store, and the panel
+				// reads them from there. Duplicating the classification here would
+				// drift from the upstream's rules.
+				throw error;
+			}
+			// PROOF: upstream accepted — record the actual serving account.
+			// Successful requests do NOT enter the log: the ledger exists purely
+			// to surface limit/failure events. facts keeps "who served last".
+			void (async () => {
+				try {
+					const s = await readState();
+					s.facts[sessionId] = { accountId: bound, atMs: Date.now() };
+					await writeState(s);
+				} catch {}
+			})();
+			if (firstChunk.done !== true) yield firstChunk.value;
+			// stream the rest; upstream failures are recorded with their true
+			// reasons: in-band error chunks (额度用尽 / 限流) carry their message
+			// in the chunk, mid-stream throws carry the transport error.
+			// NOTE: no empty-stream detection — legitimate no-text streams
+			// (tool-call turns, task status updates) are NOT failures.
+			while (true) {
+				let next_chunk;
+				try {
+					next_chunk = await upstream.next();
+				} catch (error) {
+					// mid-stream failure: upstream already accepted. Relay the throw
+					// the way the host's adapter boundary does; the upstream plugin
+					// records its own failures, so nothing is classified here.
+					throw error;
+				}
+				if (next_chunk.done === true) return;
+				// Chunks are relayed UNCHANGED. Recording/classifying a failure is
+				// the upstream plugin's job (it writes its own pool store); this
+				// router only shows what that store already says.
+				yield next_chunk.value;
+			}
+		})();
+		return routed;
+	}, { global: true });
+
+	ctx.inject(["webServer"], (webCtx) => {
+		try {
+			const port = webCtx?.webServer?.port;
+			if (typeof port === "number" && port > 0) webPortRef.port = port;
+		} catch (error) {
+			// 端口未知：seed/proxy 不可用，但不影响核心路由
+		}
+		ctx.effect(() => {
+			const disposeBindings = webCtx.webServer.register({
+				kind: "exact",
+				path: "/plugins/dsh-session-account-router/bindings",
+				handler: async (req, res) => {
+					if (!loopbackOk(req, res)) return;
+					try {
+						if (req.method === "GET") {
+							const url = new URL(req.url ?? "/", "http://127.0.0.1");
+							const sessionId = (url.searchParams.get("sessionId") ?? "").trim();
+							const wantLog = url.searchParams.get("log") === "1";
+							const state = await readState();
+							const accountId = sessionId !== "" ? (state.bindings[sessionId] ?? "") : "";
+							const fact = sessionId !== "" ? (state.facts[sessionId] ?? null) : null;
+							// The panel shows what the UPSTREAM plugin recorded, not a
+							// second copy maintained here.
+							const failures = wantLog ? await readUpstreamFailures() : undefined;
+							res.writeHead(200, { "Content-Type": "application/json" });
+							res.end(JSON.stringify({ ok: true, sessionId, accountId, fact, ...(wantLog ? { failures } : {}) }));
+							return;
+						}
+						if (req.method !== "POST") {
+							res.writeHead(405, { "Content-Type": "application/json" });
+							res.end(JSON.stringify({ ok: false, error: "method not allowed" }));
+							return;
+						}
+						const body = await readBody(req);
+						const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+						const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+						if (sessionId === "" || (accountId !== "" && !/^[0-9a-f]{24}$/.test(accountId))) {
+							res.writeHead(400, { "Content-Type": "application/json" });
+							res.end(JSON.stringify({ ok: false, error: "sessionId must be non-empty; accountId must be empty or a 24-hex account id" }));
+							return;
+						}
+						const state = await readState();
+						if (accountId === "") delete state.bindings[sessionId];
+						else state.bindings[sessionId] = accountId;
+						delete state.facts[sessionId];
+						await writeState(state);
+						// Refresh the in-memory binding index IMMEDIATELY. Waiting for
+						// the 10s poll left a window where the just-chosen pill had not
+						// taken effect and the request fell through to the global pool.
+						await refreshIndex();
+						// Prebuild the stack before returning so the first message after
+						// the click routes to the bound account instead of warming lazily.
+						if (accountId !== "") {
+							try { await stackFor(accountId); } catch {}
+						}
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ ok: true, sessionId, accountId }));
+					} catch (error) {
+						res.writeHead(500, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ ok: false, error: String(error instanceof Error ? error.message : error) }));
+					}
+				}
+			});
+			/** Accounts+credits proxy for the picker UI. */
+			const disposeUsage = webCtx.webServer.register({
+				kind: "exact",
+				path: "/plugins/dsh-session-account-router/accounts",
+				handler: async (req, res) => {
+					if (!loopbackOk(req, res)) return;
+					try {
+						const port = webCtx.webServer.port ?? "0";
+						const res2 = await fetch(`http://127.0.0.1:${port}/plugins/dsh-connect-workbuddy/usage?region=${REGION}&detail=fast`);
+						const doc = await res2.json();
+						const creditsRes = await fetch(`http://127.0.0.1:${port}/plugins/dsh-connect-workbuddy/account-credits?region=${REGION}`);
+						const credits = creditsRes.ok ? await creditsRes.json() : null;
+						const creditMap = new Map((credits !== null && Array.isArray(credits.accounts) ? credits.accounts : []).map((a) => [a.id, a.credits]));
+						const accounts = Array.isArray(doc.accounts) ? doc.accounts.map((a) => ({
+							id: a.id,
+							name: a.accountName || a.id || "",
+							credits: creditMap.has(a.id) ? creditMap.get(a.id) : undefined,
+							selected: a.selected === true,
+						})) : [];
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ ok: true, status: doc.status, accounts, servingId: doc.accountId, servingName: doc.accountName }));
+					} catch (error) {
+						res.writeHead(500, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ ok: false, error: String(error instanceof Error ? error.message : error) }));
+					}
+				}
+			});
+			/**
+			 * SELF-TEST: fire a real tiny chat request through a bound account's
+			 * own stack and report which account actually served it.
+			 */
+			const disposeSelftest = webCtx.webServer.register({
+				kind: "exact",
+				path: "/plugins/dsh-session-account-router/selftest",
+				handler: async (req, res) => {
+					if (!loopbackOk(req, res)) return;
+					try {
+						const body = await readBody(req);
+						const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+						const model = typeof body.model === "string" && body.model !== "" ? body.model : "hy4flash";
+						if (!/^[0-9a-f]{24}$/.test(accountId)) {
+							res.writeHead(400, { "Content-Type": "application/json" });
+							res.end(JSON.stringify({ ok: false, error: "accountId must be a 24-hex account id" }));
+							return;
+						}
+						const stack = await stackFor(accountId);
+						const diag = {
+							adapterType: stack.adapter === null || stack.adapter === void 0 ? String(stack.adapter) : stack.adapter.constructor?.name ?? "unknown",
+							streamType: typeof stack.adapter?.stream,
+							prepareType: typeof stack.adapter?.prepareCall,
+							proto: stack.adapter === null || stack.adapter === void 0 ? "" : Object.getOwnPropertyNames(Object.getPrototypeOf(stack.adapter)).slice(0, 12).join(","),
+							stackKeys: stack.keys ?? [],
+						};
+						const credential = await stack.store.resolve();
+						const servedAccount = accountIdOfCredential(credential);
+						let text = "";
+						let chunkCount = 0;
+						const call = await stack.adapter.prepareCall(stack.provider, model, undefined);
+						const stream = call.stream({
+							provider: stack.provider,
+							model,
+							sessionId: "router-selftest",
+							messages: [{ role: "user", content: [{ type: "text", text: "只回复两个字母：ok" }] }],
+							maxTokens: 512,
+							signal: AbortSignal.timeout(60000),
+						});
+						const chunkTypes = [];
+						for await (const chunk of stream) {
+							chunkCount += 1;
+							chunkTypes.push(chunk === null || typeof chunk !== "object" ? String(typeof chunk) : (chunk.type ?? "no-type"));
+							if (chunk !== null && typeof chunk === "object") {
+								if (chunk.type === "error") {
+									// 额度用尽/限流 surfaces here — record it
+									const reason = String(chunk.errorMessage ?? chunk.error?.errorMessage ?? chunk.error?.message ?? "").slice(0, 160);
+									try {
+										const s = await readState();
+										await appendRoutingLog(s, {
+											at: Date.now(),
+											sessionId: "selftest",
+											accountId,
+											model,
+											outcome: `error: ${reason}`,
+										});
+									} catch {}
+								}
+								if (typeof chunk.text === "string") text += chunk.text;
+								else if (chunk.type === "text" && typeof chunk.delta === "string") text += chunk.delta;
+							}
+							if (text.length > 60) break;
+						}
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({
+							ok: true,
+							diag,
+							requestedAccount: accountId,
+							servedAccount,
+							servedMatch: servedAccount === accountId,
+							model,
+							chunkCount,
+							chunkTypes: chunkTypes.slice(0, 10),
+							sample: text.slice(0, 60),
+						}));
+					} catch (error) {
+						// Surface the diag even on failure: the adapter shape mystery
+						// is exactly what this route exists to resolve.
+						let diagOnFail = null;
+						try {
+							diagOnFail = {
+								adapterType: stack?.adapter?.constructor?.name ?? "unknown",
+								streamType: typeof stack?.adapter?.stream,
+								prepareType: typeof stack?.adapter?.prepareCall,
+								proto: stack?.adapter ? Object.getOwnPropertyNames(Object.getPrototypeOf(stack.adapter)).slice(0, 14).join(",") : "",
+								stackKeys: (stack?.keys ?? []).slice(0, 40),
+								missing: stack?.missing ?? [],
+							};
+						} catch {}
+						res.writeHead(500, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ ok: false, error: String(error instanceof Error ? error.message : error), diag: diagOnFail }));
+					}
+				}
+			});
+			return () => {
+				try {
+					disposeBindings();
+				} catch {}
+				try {
+					disposeUsage();
+				} catch {}
+				try {
+					disposeSelftest();
+				} catch {}
+				for (const stack of stacks.values()) {
+					try {
+						stack.release();
+					} catch {}
+				}
+				stacks.clear();
+			};
+		});
+	});
+}
