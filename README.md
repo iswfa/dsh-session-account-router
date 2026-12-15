@@ -10,7 +10,7 @@
 |---|---|
 | 安装 | `dsh plugin --profile desktop add dsh-session-account-router` |
 | npm | https://www.npmjs.com/package/dsh-session-account-router |
-| 版本 | 0.3.2 |
+| 版本 | 0.3.3 |
 | 宿主 | DSH `>=0.2.1-rc.1 <0.4.0-0`（实测 `0.3.0-rc.1`） |
 | 依赖 | `dsh-connect-workbuddy`（本插件只调用它导出的类，不改它一行代码） |
 | 作者 | **李星星** · 抖音 `103991452` · [dabangui.com](https://dabangui.com) |
@@ -249,21 +249,21 @@ dsh plugin --profile desktop add "路径/dsh-session-account-router"
 
 ---
 
-## 相关地址
+## 🔗 相关地址
 
 | 渠道 | 地址 |
 |---|---|
-| **官网作品页**（含界面演示与说明） | https://www.dabangui.com/skill/dsh-session-account-router/ |
+| **官网作品页**（含界面演示与安装说明） | https://www.dabangui.com/skill/dsh-session-account-router/ |
 | **npm 包** | https://www.npmjs.com/package/dsh-session-account-router |
 | **GitHub 源码** | https://github.com/dabangui/dsh-session-account-router |
 
----
-
-## 作者
+## 👤 作者
 
 **李星星**
 
 - 抖音：`103991452`
 - 官网：[dabangui.com](https://dabangui.com)
 
-MIT License.
+## 📄 许可协议
+
+MIT License © 2026 李星星
