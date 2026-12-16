@@ -276,6 +276,8 @@ dsh plugin --profile desktop add "路径/dsh-session-account-router"
 
 **上游追踪：** https://github.com/dingminhua/dsh-connect-workbuddy/issues/429
 
+> **更新提示（2026-12-16）：上游已修复该缺陷。** `dsh-connect-workbuddy` 的 PR #434（merge commit `d0c8992`）已合入 main：统一 vault 写入口在内容替换成功后解除路径降级、vault-only 被降级时保留 last-resort 可见性、vault 签发更新时胜过陈旧 live、导入凭据保留权威签发时间。升级到含该修复的版本后，本节描述的「账号消失 / 重新登录无效」现象应不再出现，本机为兜底放的 `workbuddy-desktop.router-keepalive-*.info` 保活文件也可删除。本节保留作为历史记录，解释 0.4.0 那次改动的动机。
+
 ### 0.3.0
 
 账本重构：**账号为第一级，模型为第二级。**
