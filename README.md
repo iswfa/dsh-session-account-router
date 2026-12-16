@@ -10,7 +10,7 @@
 |---|---|
 | 安装 | `dsh plugin --profile desktop add dsh-session-account-router` |
 | npm | https://www.npmjs.com/package/dsh-session-account-router |
-| 版本 | 0.4.2 |
+| 版本 | 0.5.0 |
 | 宿主 | DSH `>=0.2.1-rc.1 <0.4.0-0`（实测 `0.3.0-rc.1`） |
 | 依赖 | `dsh-connect-workbuddy`（本插件只调用它导出的类，不改它一行代码） |
 | 作者 | **李星星** · 抖音 `103991452` · [dabangui.com](https://dabangui.com) |
@@ -216,6 +216,18 @@ dsh plugin --profile desktop add "路径/dsh-session-account-router"
 ## 更新日志
 
 版本规则：**中间位 = 功能性改动，末位 = 文档/关键词等非功能性改动，末位累计到 10 进位到中间位。**
+
+### 0.5.0
+
+**药丸只在选中 workbuddy 模型时出现。选别的 provider 时不画、也不起任何请求。**
+
+- 读宿主给 `conversation.input.right` 每个占位者的 `useProjection` 席位，取 `modelSelection` 投影——那是模型选择器写入、下一次请求真正会用的值，所以药丸不会和实际生效的模型不一致。
+- `next` 优先于 `lastUsed`：已经切了但还没发出的选择，仍然是输入框显示的那个。
+- 只认本路由器自己的 `workbuddy`（region cn）。选 trae / dumate / `workbuddy-global` 一律返回 `null`。该席位是 `list`，返回 `null` 是真的移除单元格。
+- Vision Router 会把会话切到 `<provider>-vision` 孪生路由，**只剥一层后缀**映射回源路由，避免开了识图药丸就消失。
+- **隐藏时不起 fetch 循环**：绑定读取、名单轮询、账本读取三个 effect 都在非激活时直接返回；离开 workbuddy 路由时顺手关掉已展开的面板。
+- 老宿主不提供该席位时保持原行为（照常显示），不会把所有会话的药丸都藏掉。
+- 实测：10 个 provider 场景全部符合预期，且各场景 React hook 调用顺序完全一致（不违反 hook 规则）。
 
 ### 0.4.2
 

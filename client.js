@@ -147,6 +147,30 @@ window.__ModuleLoader__.load({
 
     function SessionAccountPicker(props) {
       const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
+      // Model gate. The host hands every `conversation.input.right` occupant a
+      // `useProjection` seat; `modelSelection` is what the model picker writes and
+      // what the next request will use, so the pill cannot disagree with the model
+      // actually in effect. `next` outranks `lastUsed` because a selection that has
+      // landed but not been sent is still what the composer shows.
+      //
+      // Only this router's own provider counts. The router intercepts
+      // `provider === "workbuddy"` (region cn) and nothing else, so selecting
+      // trae / doubao / workbuddy-global must draw nothing AND start no fetch loop.
+      //
+      // Vision Router swaps the session to a `<provider>-vision` twin; strip
+      // exactly ONE suffix so the twin maps back to its source route.
+      //
+      // Hosts that do not provide the seat (older shells) keep the previous
+      // behaviour rather than hiding the pill everywhere.
+      const useProjection = typeof props.useProjection === 'function' ? props.useProjection : null;
+      const projection = useProjection === null ? undefined : useProjection('modelSelection');
+      const selectedProvider = (() => {
+        const raw = (projection && (projection.next || projection.lastUsed)) || null;
+        const provider = raw && typeof raw.provider === 'string' ? raw.provider : '';
+        if (provider === '') return '';
+        return provider.endsWith('-vision') ? provider.slice(0, -7) : provider;
+      })();
+      const active = useProjection === null ? true : selectedProvider === 'workbuddy';
       const [open, setOpen] = useState(false);
       const [tab, setTab] = useState('accounts'); // 'accounts' | 'log'
       const [accounts, setAccounts] = useState(null);
@@ -195,6 +219,7 @@ window.__ModuleLoader__.load({
 
       // binding for THIS session; re-read when session changes
       useEffect(() => {
+        if (!active) return undefined;
         if (sessionId === '') {
           setBound(undefined);
           return undefined;
@@ -215,16 +240,18 @@ window.__ModuleLoader__.load({
         return () => {
           live = false;
         };
-      }, [sessionId]);
+      }, [sessionId, active]);
 
       // Roster poll. While the panel is OPEN we also refresh credits (the
       // official card does the same, and only then). While it is closed we read
       // the account list ONLY — no per-account upstream fan-out.
+      // Inactive (another provider selected) starts no loop at all.
       useEffect(() => {
+        if (!active) return undefined;
         void loadAccounts(open);
         const timer = setInterval(() => void loadAccounts(open), open ? 20000 : 60000);
         return () => clearInterval(timer);
-      }, [open, loadAccounts]);
+      }, [open, loadAccounts, active]);
 
       // 账本：读取官方插件已经记录的失败，不在这里维护第二份副本
       const loadLog = useCallback(async () => {
@@ -240,8 +267,13 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId]);
       useEffect(() => {
-        if (open && tab === 'log') void loadLog();
-      }, [open, tab, loadLog]);
+        if (active && open && tab === 'log') void loadLog();
+      }, [open, tab, loadLog, active]);
+
+      // Leaving the workbuddy route must not leave a panel hanging open.
+      useEffect(() => {
+        if (!active) setOpen(false);
+      }, [active]);
 
       // close on outside click / Escape
       useEffect(() => {
@@ -301,6 +333,11 @@ window.__ModuleLoader__.load({
       const shownCredits = shownId !== undefined ? creditsOf(shownId) : undefined;
       const shownFull = shownCredits !== undefined ? shown + ' · ' + shownCredits : shown;
       const label = sessionId === '' ? null : (isBound ? '🔒 ' : '🌐 全局·') + shownFull;
+
+      // Another provider is selected: draw nothing. This seat is a `list`, so
+      // returning null really removes the cell (unlike a `single` seat, where a
+      // component returning null still leaves its wrapper behind).
+      if (!active) return null;
 
       if (label === null) {
         return h('span', {
