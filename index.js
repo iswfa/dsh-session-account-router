@@ -278,14 +278,23 @@ async function readUpstreamFailures() {
  * `source: "router"` marks who saw it. Dedup is by account+model in
  * {@link appendRoutingLog}, so a flapping model keeps only its latest failure.
  */
+/**
+ * Record one failure into the ledger, and REPORT WHY when it does not.
+ *
+ * The return value exists for one reason: a missing ledger row is otherwise
+ * ambiguous between "the official shim never called us" and "it called us and
+ * we declined". Returning the reason lets the caller log which of the two it
+ * was, so the next occurrence is diagnosable from the log alone.
+ */
 async function recordAccountFailure(accountId, failure) {
-	if (typeof accountId !== "string" || accountId === "") return;
-	if (failure === null || typeof failure !== "object") return;
+	if (typeof accountId !== "string" || accountId === "") return "skip:bad-account";
+	if (failure === null || typeof failure !== "object") return "skip:bad-failure";
 	const kind = typeof failure.kind === "string" ? failure.kind : "";
 	const message = typeof failure.message === "string" ? failure.message : "";
 	// A success outcome is not a failure; the official callback never sends one,
 	// but the guard keeps the ledger honest if a future shape does.
-	if (kind === "" || kind === "ok") return;
+	if (kind === "") return "skip:empty-kind";
+	if (kind === "ok") return "skip:ok";
 	const state = await readState();
 	await appendRoutingLog(state, {
 		at: Date.now(),
@@ -300,6 +309,7 @@ async function recordAccountFailure(accountId, failure) {
 		message: `${typeof failure.status === "number" ? `${failure.status} ` : ""}${message}`.trim().slice(0, 300),
 		source: "router",
 	});
+	return "written";
 }
 
 /** Append one routing record to the ledger's bounded log. */
@@ -484,10 +494,23 @@ export function apply(ctx) {
 			// the panel would show only the requests that happened to go through
 			// the official path. The callback shape is the official one:
 			// (accountId, { status, kind, message, modelId? }).
+			// Diagnostic: log EVERY invocation, including the ones we decline.
+			// A ledger row that never appears is otherwise ambiguous between
+			// "the shim never called us" and "it called us and we skipped it".
+			// With this line, `router-listener.log` alone answers which.
 			onAccountFailure: (failedAccountId, failure) => {
-				void recordAccountFailure(failedAccountId, failure).catch((error) => {
-					ctx.logger.warn("dsh-session-account-router: recording an account failure failed", error);
-				});
+				const kind = failure && typeof failure === "object" && typeof failure.kind === "string" ? failure.kind : "?";
+				const status = failure && typeof failure === "object" && typeof failure.status === "number" ? failure.status : "?";
+				const model = failure && typeof failure === "object" && typeof failure.modelId === "string" ? failure.modelId : "?";
+				const who = typeof failedAccountId === "string" ? failedAccountId.slice(0, 8) : "?";
+				void recordAccountFailure(failedAccountId, failure)
+					.then((result) => {
+						void appendListen(`failure-cb account=${who} kind=${kind} status=${status} model=${model} result=${result}`);
+					})
+					.catch((error) => {
+						void appendListen(`failure-cb account=${who} kind=${kind} status=${status} model=${model} result=threw`);
+						ctx.logger.warn("dsh-session-account-router: recording an account failure failed", error);
+					});
 			},
 			// Diagnostic (read-only): log the affinity key the shim is about to
 			// send for this exact body, plus its size. `X-Conversation-ID` is
@@ -815,18 +838,34 @@ export function apply(ctx) {
 					}
 				}
 			});
-			/** Accounts+credits proxy for the picker UI. */
+			/**
+			 * Accounts+credits proxy for the picker UI.
+			 *
+			 * `?credits=1` is REQUIRED to fan out to the official per-account
+			 * credits route. That route reads upstream ONCE PER ACCOUNT, and the
+			 * official card deliberately calls it only while its panel is open.
+			 * Polling it in the background from every session pill multiplied
+			 * those upstream reads by the number of open sessions; each read is
+			 * also a chance for the gateway to answer 401, which makes the
+			 * official store demote that credential file and drop the account
+			 * from its roster until the host restarts. So the roster poll asks
+			 * for the account list only, and credits are fetched on demand.
+			 */
 			const disposeUsage = webCtx.webServer.register({
 				kind: "exact",
 				path: "/plugins/dsh-session-account-router/accounts",
 				handler: async (req, res) => {
 					if (!loopbackOk(req, res)) return;
 					try {
+						const wantCredits = /[?&]credits=1(?:&|$)/.test(String(req.url ?? ""));
 						const port = webCtx.webServer.port ?? "0";
 						const res2 = await fetch(`http://127.0.0.1:${port}/plugins/dsh-connect-workbuddy/usage?region=${REGION}&detail=fast`);
 						const doc = await res2.json();
-						const creditsRes = await fetch(`http://127.0.0.1:${port}/plugins/dsh-connect-workbuddy/account-credits?region=${REGION}`);
-						const credits = creditsRes.ok ? await creditsRes.json() : null;
+						let credits = null;
+						if (wantCredits) {
+							const creditsRes = await fetch(`http://127.0.0.1:${port}/plugins/dsh-connect-workbuddy/account-credits?region=${REGION}`);
+							credits = creditsRes.ok ? await creditsRes.json() : null;
+						}
 						const creditMap = new Map((credits !== null && Array.isArray(credits.accounts) ? credits.accounts : []).map((a) => [a.id, a.credits]));
 						const accounts = Array.isArray(doc.accounts) ? doc.accounts.map((a) => ({
 							id: a.id,

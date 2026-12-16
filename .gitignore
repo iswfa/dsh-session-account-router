@@ -12,6 +12,9 @@ dist/
 *.bak
 *.bak-*
 
+# 内部交接文档（不公开）
+HANDOFF.md
+
 # 编辑器 / 系统
 .vscode/
 .idea/

@@ -159,12 +159,28 @@ window.__ModuleLoader__.load({
       const [expanded, setExpanded] = useState({});
       const rootRef = useRef(null);
 
-      const loadAccounts = useCallback(async () => {
+      // withCredits=true fans out to the official per-account credits route
+      // (one upstream read PER account). Only the OPEN panel asks for it; the
+      // background roster poll must not, or every open session multiplies those
+      // reads and each one can get a gateway 401 that makes the official store
+      // drop that account from its roster until the host restarts.
+      const loadAccounts = useCallback(async (withCredits) => {
         try {
-          const res = await fetch(ACCOUNTS_ROUTE, { credentials: 'same-origin' });
+          const url = withCredits === true ? ACCOUNTS_ROUTE + '?credits=1' : ACCOUNTS_ROUTE;
+          const res = await fetch(url, { credentials: 'same-origin' });
           const doc = res.ok ? await res.json() : null;
           if (doc !== null && doc.ok === true) {
-            setAccounts(doc.accounts);
+            // A roster-only answer carries no credits; keep the last known
+            // figure so the pill does not flicker to "—" between panel opens.
+            setAccounts((prev) => {
+              const known = new Map((Array.isArray(prev) ? prev : [])
+                .filter((a) => a && a.credits !== undefined)
+                .map((a) => [a.id, a.credits]));
+              return (Array.isArray(doc.accounts) ? doc.accounts : []).map((a) => ({
+                ...a,
+                credits: a.credits !== undefined ? a.credits : known.get(a.id),
+              }));
+            });
             setServing({ id: doc.servingId, name: doc.servingName });
             setError(null);
           } else {
@@ -201,15 +217,12 @@ window.__ModuleLoader__.load({
         };
       }, [sessionId]);
 
-      // roster poll: frequent while open, light (60s) while closed so the pill
-      // label always carries fresh credits
+      // Roster poll. While the panel is OPEN we also refresh credits (the
+      // official card does the same, and only then). While it is closed we read
+      // the account list ONLY — no per-account upstream fan-out.
       useEffect(() => {
-        void loadAccounts();
-        if (open) {
-          const timer = setInterval(() => void loadAccounts(), 20000);
-          return () => clearInterval(timer);
-        }
-        const timer = setInterval(() => void loadAccounts(), 60000);
+        void loadAccounts(open);
+        const timer = setInterval(() => void loadAccounts(open), open ? 20000 : 60000);
         return () => clearInterval(timer);
       }, [open, loadAccounts]);
 
