@@ -10,7 +10,7 @@
 |---|---|
 | 安装 | `dsh plugin --profile desktop add dsh-session-account-router` |
 | npm | https://www.npmjs.com/package/dsh-session-account-router |
-| 版本 | 0.5.0 |
+| 版本 | 0.7.2 |
 | 宿主 | DSH `>=0.2.1-rc.1 <0.4.0-0`（实测 `0.3.0-rc.1`） |
 | 依赖 | `dsh-connect-workbuddy`（本插件只调用它导出的类，不改它一行代码） |
 | 作者 | **李星星** · 抖音 `103991452` · [dabangui.com](https://dabangui.com) |
@@ -217,6 +217,38 @@ dsh plugin --profile desktop add "路径/dsh-session-account-router"
 
 版本规则：**中间位 = 功能性改动，末位 = 文档/关键词等非功能性改动，末位累计到 10 进位到中间位。**
 
+### 0.7.0
+
+**修掉一个资源泄漏：卸载时不关 loopback 服务器。**
+
+`createWorkBuddyShim` 每个栈起一个 loopback HTTP 服务，并返回 `close()` 用来关它。本插件原来 `release: () => {}` 是空函数，而卸载 disposer 会对每个栈调 `stack.release()` —— 于是**每个绑定账号泄漏一个服务器和它的连接**，插件热重载/卸载一次泄漏一批。
+
+- `release` 接到 `shim.close()`。
+- disposer 改为 `async`，先清 `stacks` 再 `await Promise.allSettled` 等所有 close 完成；单个 close 抛错不影响其余。
+- 实测：3 个栈全部关闭后 disposer 才返回；一个 release 抛错时其余 2 个仍正常关闭。
+
+### 0.6.0
+
+**两处修复。第一处让模型拿回 CN 兼容标记，第二处修掉账本并发写丢失。**
+
+**1. provider id 改用上游认识的那个**
+
+原来给官方 adapter 工厂传的是私有 id `workbuddy-acct-<24hex>`。但 `createWorkBuddyAdapter` 用 `regionOfProvider(providerId)` 推导模型的 CN 兼容标记，而那个函数是**精确匹配** `{cn:"workbuddy", global:"workbuddy-global"}`——私有 id 匹配不上，返回 `undefined`，于是模型丢了 `compat.supportsMidConvoSystemMessages`，宿主按「非 CN 路线」装配 prompt。
+
+现在传 `workbuddy`。**安全前提**：本插件从不把 adapter 注册给宿主（`ctx.llm.registerAdapter` 在本包里 0 处），这个 id 只在自己的栈内部流转，不会和官方注册冲突；按账号隔离靠 `stacks` 的键，不靠 provider id。
+
+**2. 账本读-改-写串行化**
+
+官方 shim 按账号回调失败，一轮可能同时来好几个（重试风暴尤其）。原来每个回调各自 `readState → 改 → writeState`，两个后果：并发写互相覆盖（**已上报的失败在账本里查不到**），tmp→rename 提交也会撞同一目标。
+
+0.4.2 加的 `failure-cb` 诊断抓到了实证：**一天 35 次回调里 17 次 `result=threw`**。
+
+现在所有外部写路径都过一条 Promise 队列；队列挂在**前一个任务的 settle**（不是仅成功）上，一次写失败不会卡死后续。
+
+**实测**：40 次并发回调（4 账号 × 10 模型）→ `written=40 / threw=0`，账本 40 行、40 个唯一 key，无丢失；同账号同模型连写 5 次仍只留最新一条。
+
+**尚未证明的**：第一处是确切的代码缺陷，但**没有证明它就是 `ECONNRESET` 的成因**。已排除 wireProfile（默认都是 balanced）、stableConversationId（都是 true）、设备头（本机 virtual 且无覆盖，传 `{}` 与官方等效）、token 吊销（7 账号积分全读到）、请求体过大（官方同量级 6.45–6.49 MB 正常）。修完需要真实会话复现来判定。
+
 ### 0.5.0
 
 **药丸只在选中 workbuddy 模型时出现。选别的 provider 时不画、也不起任何请求。**
@@ -288,7 +320,11 @@ dsh plugin --profile desktop add "路径/dsh-session-account-router"
 
 **上游追踪：** https://github.com/dingminhua/dsh-connect-workbuddy/issues/429
 
-> **更新提示（2026-12-16）：上游已修复该缺陷。** `dsh-connect-workbuddy` 的 PR #434（merge commit `d0c8992`）已合入 main：统一 vault 写入口在内容替换成功后解除路径降级、vault-only 被降级时保留 last-resort 可见性、vault 签发更新时胜过陈旧 live、导入凭据保留权威签发时间。升级到含该修复的版本后，本节描述的「账号消失 / 重新登录无效」现象应不再出现，本机为兜底放的 `workbuddy-desktop.router-keepalive-*.info` 保活文件也可删除。本节保留作为历史记录，解释 0.4.0 那次改动的动机。
+> **更新提示（2026-12-16）：上游已修复该缺陷。** `dsh-connect-workbuddy` 的 PR #434（merge commit `d0c8992`）已合入 main：统一 vault 写入口在内容替换成功后解除路径降级、vault-only 被降级时保留 last-resort 可见性、vault 签发更新时胜过陈旧 live、导入凭据保留权威签发时间。**但该修复尚未随版本发布**——实测 5.40.1 仍是旧行为。升级到含该修复的版本后，本节描述的「账号消失 / 重新登录无效」现象应不再出现。本节保留作为历史记录，解释 0.4.0 那次改动的动机。
+>
+> **撤回一个兜底做法（2026-12-17）。** 曾一度在桌面 auth 目录放 `workbuddy-desktop.router-keepalive-*.info` 快照，让 vault-only 账号借用「桌面候选有恢复兜底」这条路径保持可见。**该做法已废弃并全部删除**：上游 token 是**每天自动轮换**的（不只在你重新登录时变），快照因此每天变旧；一旦 vault 路径被降级，兜底就把账号钉在昨天的 token 上，表现为「账号可见但恒定 401」，而且逐账号积分读会把 401 扩散到更多路径。实测代价大于收益，故移除。
+>
+> **在含修复的版本发布之前，唯一可靠的处理是：账号从列表消失时重启宿主**（降级名单随进程清空）。不需要额外脚本，也不需要重新登录。
 
 ### 0.3.0
 
@@ -326,9 +362,9 @@ dsh plugin --profile desktop add "路径/dsh-session-account-router"
 
 | 渠道 | 地址 |
 |---|---|
-| **官网作品页**（含界面演示与安装说明） | https://www.dabangui.com/skill/dsh-session-account-router/ |
+| **官网作品页**（含界面演示与安装说明） | https://www.dabangui.com/app/dsh-session-account-router/ |
 | **npm 包** | https://www.npmjs.com/package/dsh-session-account-router |
-| **GitHub 源码** | https://github.com/dabangui/dsh-session-account-router |
+| **GitHub 源码** | https://github.com/iswfa/dsh-session-account-router |
 
 ## 👤 作者
 
