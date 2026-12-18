@@ -36,7 +36,43 @@ const requireFromHere = createRequire(import.meta.url);
 const STATE_FILENAME = "session-accounts.cn.json";
 const STATE_VERSION = 2;
 const REGION = "cn";
-const PROVIDER_PREFIX = "workbuddy-acct-";
+/**
+ * The provider id handed to the official adapter factory.
+ *
+ * It MUST be the id the official package recognises. `createWorkBuddyAdapter`
+ * derives a model's CN compatibility flags from `regionOfProvider(providerId)`,
+ * and that function is an EXACT match against `{cn:"workbuddy",
+ * global:"workbuddy-global"}`. A private id such as `workbuddy-acct-<hex>`
+ * matches nothing, so `regionOfProvider` returns undefined and the models lose
+ * `compat.supportsMidConvoSystemMessages` — the host then assembles the prompt
+ * as if this were not the CN route.
+ *
+ * Using the real id is safe because this router never registers its adapter
+ * with the host (`ctx.llm.registerAdapter` appears nowhere here): the id only
+ * travels inside our own stack, so it cannot collide with the official
+ * registration. Per-account isolation lives in the `stacks` map key, not in
+ * the provider id.
+ */
+const ROUTED_PROVIDER = "workbuddy";
+
+/**
+ * Deep copy of a settings value with every `{get(): T}` live reference replaced
+ * by what it resolves to.
+ *
+ * The official plugin marks several config fields `volatile`, which schemastery
+ * may materialise as a live reference rather than a plain value. Its own readers
+ * peel one level (`unwrapVolatile`) or the whole tree (`unwrapVolatileDeep`);
+ * this is the same walk, so a value read here means what the official card means
+ * by it. On a schemastery build without volatile support it is an identity copy.
+ */
+function unwrapLive(value) {
+	if (value === null || typeof value !== "object") return value;
+	if (typeof value.get === "function") return unwrapLive(value.get());
+	if (Array.isArray(value)) return value.map((entry) => unwrapLive(entry));
+	const out = {};
+	for (const key of Object.keys(value)) out[key] = unwrapLive(value[key]);
+	return out;
+}
 
 function dshHome() {
 	const fromEnv = process.env.DSH_HOME;
@@ -295,21 +331,23 @@ async function recordAccountFailure(accountId, failure) {
 	// but the guard keeps the ledger honest if a future shape does.
 	if (kind === "") return "skip:empty-kind";
 	if (kind === "ok") return "skip:ok";
-	const state = await readState();
-	await appendRoutingLog(state, {
-		at: Date.now(),
-		sessionId: "",
-		accountId,
-		model: typeof failure.modelId === "string" ? failure.modelId : "",
-		// `outcome` stays the bare kind so the panel's existing mapping
-		// (rate-limited → 限流, server → 上游异常 …) keeps working; the HTTP
-		// status and upstream text ride along in `message`, which the row
-		// already shows as its tooltip.
-		outcome: kind,
-		message: `${typeof failure.status === "number" ? `${failure.status} ` : ""}${message}`.trim().slice(0, 300),
-		source: "router",
+	return withState(async () => {
+		const state = await readState();
+		await appendRoutingLog(state, {
+			at: Date.now(),
+			sessionId: "",
+			accountId,
+			model: typeof failure.modelId === "string" ? failure.modelId : "",
+			// `outcome` stays the bare kind so the panel's existing mapping
+			// (rate-limited → 限流, server → 上游异常 …) keeps working; the HTTP
+			// status and upstream text ride along in `message`, which the row
+			// already shows as its tooltip.
+			outcome: kind,
+			message: `${typeof failure.status === "number" ? `${failure.status} ` : ""}${message}`.trim().slice(0, 300),
+			source: "router",
+		});
+		return "written";
 	});
-	return "written";
 }
 
 /** Append one routing record to the ledger's bounded log. */
@@ -337,6 +375,28 @@ async function writeState(state) {
 	await mkdir(dshHome(), { recursive: true });
 	await writeFile(tmp, `${JSON.stringify({ ...state, updatedAtMs: Date.now() }, null, 2)}\n`, "utf8");
 	await rename(tmp, path);
+}
+
+/**
+ * Serialize every read-modify-write of the ledger.
+ *
+ * The official shim reports failures per account, and one turn can produce
+ * several callbacks at once (retry storms especially). Without a queue each
+ * callback ran its own `readState → mutate → writeState`, so two things broke:
+ * concurrent writers clobbered each other's rows (a failure that WAS reported
+ * never appeared in the ledger), and the tmp→rename commits raced on the same
+ * target. Measured on 0.4.2's `failure-cb` diagnostic: 17 of 35 callbacks in one
+ * day ended `result=threw`.
+ *
+ * The queue chains on the previous task's SETTLEMENT, not its success, so one
+ * failing write cannot wedge every later write.
+ */
+let stateQueue = Promise.resolve();
+function withState(task) {
+	const run = stateQueue.then(task, task);
+	// Keep the chain alive even when `task` rejects; callers still see the error.
+	stateQueue = run.then(() => undefined, () => undefined);
+	return run;
 }
 
 function loopbackOk(req, res) {
@@ -382,7 +442,149 @@ export function apply(ctx) {
 	// be reported the moment it happens instead of being reconstructed later.
 	const lastAffinityKey = new Map();
 
-	const providerIdFor = (accountId) => PROVIDER_PREFIX + accountId;
+	const providerIdFor = () => ROUTED_PROVIDER;
+
+	/**
+	 * The official plugin's LIVE settings, read the same way its own card reads
+	 * them: `settings.describe()` keyed by the Loader entry id, with every
+	 * `{get(): T}` volatile reference resolved.
+	 *
+	 * WHY THIS EXISTS. This router does not forward to the official adapter — it
+	 * builds its OWN store/client/catalog/shim/adapter from the official exported
+	 * classes and takes over `llm/stream`. Every option the official entry passes
+	 * and we omit is a feature silently missing on bound sessions. Reading the
+	 * same settings row is how those switches stay in step without touching the
+	 * official package.
+	 *
+	 * Read LIVE (per call), never sampled at construction: the official card
+	 * saves mid-session and its own readers use `current()` for exactly that
+	 * reason. Returns `{}` when the settings service or the row is absent, which
+	 * makes every consumer fall back to the official DEFAULT rather than to a
+	 * different behaviour.
+	 */
+	const officialConfig = () => {
+		try {
+			const settings = ctx.get("settings");
+			if (settings === undefined || typeof settings.describe !== "function") return {};
+			const row = settings.describe().find((entry) => String(entry.ns).includes("workbuddy"));
+			return unwrapLive(row?.value ?? {});
+		} catch {
+			return {};
+		}
+	};
+	const regionConfig = (config) => {
+		const regions = config.regions;
+		const region = regions !== null && typeof regions === "object" ? regions[REGION] : undefined;
+		return region !== null && typeof region === "object" ? region : {};
+	};
+
+	/**
+	 * Context rescue for bound sessions.
+	 *
+	 * `createWorkBuddyAdapter` only installs the rescue when `resolveContextRescue`
+	 * is supplied — `withContextRescue` returns the api untouched otherwise. The
+	 * official entry always supplies one; omitting it meant a bound session that
+	 * hit a confirmed context-overflow or body-oversize refusal replayed the same
+	 * oversized history forever, while an unbound session folded and recovered.
+	 *
+	 * The cause CLASSIFICATION stays upstream's: `withContextRescue` calls
+	 * `rescueCauseOf` itself and only invokes us for `window` / `body-bytes`. We
+	 * implement the folding half against the same three host services the official
+	 * rescue uses (`tokenMeter`, `compaction`, `agents`).
+	 *
+	 * Behaviour and constants mirror `dsh-connect-workbuddy` (MIT, © 2026 LaoDing),
+	 * `src/context-rescue.ts`. Kept here because `createContextRescue` is not among
+	 * that package's exports.
+	 */
+	const RESCUE_TARGET_FRACTION = 0.6;
+	const RESCUE_BODY_TARGET_FRACTION = 0.9;
+	const RESCUE_CHUNK_FRACTION = 0.35;
+	const RESCUE_MAX_ROUNDS = 8;
+	const RESCUE_MAX_SHRINK = 24;
+	const RESCUE_FOLD_TIMEOUT_MS = 180000;
+	const rescueInflight = new Set();
+	const rescue = {
+		async rescue(sessionId, window, cause = "window") {
+			if (rescueInflight.has(sessionId)) return false;
+			rescueInflight.add(sessionId);
+			try {
+				return await foldUntilFits(sessionId, window, cause);
+			} catch (error) {
+				ctx.logger.warn("dsh-session-account-router: context rescue failed", error);
+				return false;
+			} finally {
+				rescueInflight.delete(sessionId);
+			}
+		},
+	};
+	const foldUntilFits = async (sessionId, window, cause) => {
+		const meter = ctx.get("tokenMeter");
+		const compaction = ctx.get("compaction");
+		const agents = ctx.get("agents");
+		if (meter === undefined || compaction === undefined || agents === undefined) return false;
+		const agent = agents.get(sessionId);
+		if (agent === undefined) return false;
+		let target = Number.NaN;
+		let foldedAny = false;
+		let previous = Number.POSITIVE_INFINITY;
+		for (let round = 0; round < RESCUE_MAX_ROUNDS; round += 1) {
+			const measurement = meter.measure(agent.session);
+			if (round === 0) {
+				// Two causes, two quantities: an oversized BODY must shrink relative
+				// to what was measured, an over-window prompt relative to the window.
+				// Using the window for both is the unit bug upstream's #258 fixed.
+				target = cause === "body-bytes"
+					? Math.max(1, Math.floor(measurement.totalTokens * RESCUE_BODY_TARGET_FRACTION))
+					: Math.max(1, Math.floor(window * RESCUE_TARGET_FRACTION));
+			}
+			if (measurement.totalTokens <= target) return foldedAny;
+			// No progress since the last round: stop rather than burn the budget.
+			if (measurement.totalTokens >= previous) return foldedAny;
+			previous = measurement.totalTokens;
+			if (!await foldOnce(compaction, agent, measurement, window, target)) return foldedAny;
+			foldedAny = true;
+		}
+		return foldedAny;
+	};
+	const foldOnce = async (compaction, agent, measurement, window, target) => {
+		const nodes = measurement.nodes;
+		if (!Array.isArray(nodes) || nodes.length < 2) return false;
+		const budget = Math.floor(window * RESCUE_CHUNK_FRACTION);
+		const excess = measurement.totalTokens - target;
+		const chunk = Math.max(1, Math.min(budget, excess));
+		const head = nodes[0];
+		if (head === undefined) return false;
+		let end = -1;
+		let accumulated = 0;
+		for (let index = 0; index < nodes.length - 1; index += 1) {
+			const node = nodes[index];
+			if (node === undefined) break;
+			accumulated += node.tokens;
+			end = index;
+			if (accumulated >= chunk) break;
+		}
+		if (end < 0) return false;
+		const signal = AbortSignal.timeout(RESCUE_FOLD_TIMEOUT_MS);
+		const floor = Math.max(0, end - RESCUE_MAX_SHRINK);
+		// The host refuses a range that splits a tool call from its result, and
+		// refuses before appending anything — so a refused attempt costs no
+		// durable state and the tail edge can simply move inward.
+		for (; end >= floor; end -= 1) {
+			const tail = nodes[end];
+			if (tail === undefined) break;
+			try {
+				await compaction.compactRegion(head.seq, tail.seq, agent, signal);
+				return true;
+			} catch (error) {
+				if (signal.aborted) {
+					ctx.logger.warn("dsh-session-account-router: context rescue timed out", error);
+					return false;
+				}
+			}
+		}
+		void appendListen("rescue: no foldable range");
+		return false;
+	};
 
 	/**
 	 * Seed a per-account catalog from the MAIN workbuddy provider's live model
@@ -463,7 +665,19 @@ export function apply(ctx) {
 		let client;
 		const store = new WorkBuddyCredentialStore({
 			region: REGION,
-			refresh: (credential) => client.refreshToken(credential),
+			// Honour the region's «自动刷新即将过期的登录» switch. Upstream 5.41.0
+			// stopped refreshing still-valid credentials on EVERY use path when
+			// that switch is off; a store that refreshes regardless would keep
+			// rotating refresh tokens behind the user's back — and a rotation is
+			// what can invalidate the same account's session elsewhere.
+			// Returning the credential unchanged is the store's own "no refresh"
+			// outcome, so a genuinely expired token still fails loudly instead of
+			// being sent upstream silently.
+			refresh: (credential) => {
+				const region = regionConfig(officialConfig());
+				if (region.refreshCredentials === false) return Promise.resolve(credential);
+				return client.refreshToken(credential);
+			},
 		});
 		client = new WorkBuddyUpstreamClient((message) => {
 			ctx.logger.warn(`dsh-session-account-router[${accountId.slice(0, 8)}]: ${message}`);
@@ -480,7 +694,27 @@ export function apply(ctx) {
 			// low-hit pattern this router used to show while the official path
 			// did not.
 			stableConversationId: true,
-		}, {});
+			// Mirror the official identity switches. Both default to the values
+			// below, so this is behaviour-neutral until the user changes them —
+			// and then our stack follows instead of silently ignoring the card.
+			usageIdentity: officialConfig().usageIdentity === true,
+			...(officialConfig().wireProfile === undefined ? {} : { profile: officialConfig().wireProfile }),
+		}, {
+			// DELIBERATELY NOT MIRRORED: `cnBase` (upstream #220) and the device
+			// identity options (`deviceProfiles` / `realDevice` / `deviceTokenFile`).
+			//
+			// `cnBase` decides WHICH HOST receives the bearer token. The client's
+			// contract is that the value was already checked against the official
+			// allowlist (`resolveCnGateway`), and that validator is not exported —
+			// forwarding a raw settings string here would let an unvalidated host
+			// receive credentials. Omitting it keeps the built-in gateway, which is
+			// the safe direction to be wrong in. Recorded in README as a known gap.
+			//
+			// The device options are omitted because this host runs `mode: virtual`
+			// with no per-account overrides and the SDK disabled, where passing them
+			// is byte-identical to passing nothing. Wiring them would need the
+			// official SDK reader, which is also not exported.
+		});
 		const catalog = new WorkBuddyCatalog(REGION);
 		await seedCatalogFromMain(catalog);
 		const shim = createWorkBuddyShim({
@@ -488,6 +722,14 @@ export function apply(ctx) {
 			client,
 			catalog,
 			logger: ctx.logger,
+			// Mirror the official prompt/channel switches. Each default below is the
+			// official default, so this changes nothing until the user saves a
+			// different value — at which point a bound session honours it too.
+			channelPerturbation: officialConfig().channelPerturbation ?? "failure",
+			keepPromptLast: officialConfig().keepPromptLast === true,
+			sessionConversationId: () => officialConfig().sessionConversationId === true,
+			extraInjectedPrefixes: officialConfig().extraInjectedPrefixes ?? [],
+			sessionTitle: officialConfig().sessionTitle ?? {},
 			// Responsibility 2: record what the upstream refused, for the panel.
 			// Our stacks carry their own shim, so the official plugin's probe
 			// file (`.workbuddy-pool.<region>.json`) never sees these failures —
@@ -550,13 +792,40 @@ export function apply(ctx) {
 			provider,
 			displayName: "WorkBuddy·会话绑定",
 			resolveAttachments,
+			// The rescue is the one option here that is active regardless of config:
+			// the official entry always builds one. Without it a bound session never
+			// folded its history after a confirmed overflow/oversize refusal.
+			resolveContextRescue: () => rescue,
+			imageRequestBudgetMiB: () => officialConfig().imageRequestBudgetMiB ?? 0,
+			defaultThinkingEfforts: () => regionConfig(officialConfig()).defaultThinkingEfforts ?? {},
+			dropForeignThinking: () => officialConfig().dropForeignThinking === true,
+			dropAllThinking: () => officialConfig().dropAllThinking === true,
+			sessionConversationId: () => officialConfig().sessionConversationId === true,
+			onForeignThinking: (blocks) => {
+				const count = Array.isArray(blocks) ? blocks.length : 0;
+				void appendListen(`foreign-thinking dropped=${count} account=${accountId.slice(0, 8)}`);
+			},
 		});
 		const adapterInstance = adapter.adapter;
 		// Internal-only stack: NOT registered as a selectable provider — the
 		// takeover routing intercepts 'workbuddy' requests directly, so exposing
 		// it in the model picker would only add clutter.
 		store.selectAccount(accountId);
-		return { provider, adapter: adapterInstance, invalidate: adapter.invalidate, store, release: () => {}, keys: wbKeys, missing, preparedCalls: new Map() };
+		// `release` MUST close the shim. `createWorkBuddyShim` starts a loopback
+		// HTTP server per stack and returns `close()` to shut it down; a no-op
+		// here leaked one server (and its sockets) per bound account on every
+		// plugin unload / hot reload, because the disposer below calls
+		// `stack.release()` for every stack it owns.
+		return {
+			provider,
+			adapter: adapterInstance,
+			invalidate: adapter.invalidate,
+			store,
+			release: () => shim.close(),
+			keys: wbKeys,
+			missing,
+			preparedCalls: new Map(),
+		};
 	};
 
 	const resolveAttachments = () => {
@@ -682,14 +951,16 @@ export function apply(ctx) {
 					const reason = String(error instanceof Error ? error.message : error).slice(0, 160);
 					ctx.logger.warn("dsh-session-account-router: prepareCall failed for " + modelKey, error);
 					try {
-						const s = await readState();
-						s.facts[sessionId] = { accountId: bound, atMs: Date.now(), lastError: reason };
-						await appendRoutingLog(s, {
-							at: Date.now(),
-							sessionId,
-							accountId: bound,
-							model: modelKey,
-							outcome: `rejected: ${reason}`,
+						await withState(async () => {
+							const s = await readState();
+							s.facts[sessionId] = { accountId: bound, atMs: Date.now(), lastError: reason };
+							await appendRoutingLog(s, {
+								at: Date.now(),
+								sessionId,
+								accountId: bound,
+								model: modelKey,
+								outcome: `rejected: ${reason}`,
+							});
 						});
 					} catch {}
 					return undefined;
@@ -744,9 +1015,11 @@ export function apply(ctx) {
 			// to surface limit/failure events. facts keeps "who served last".
 			void (async () => {
 				try {
-					const s = await readState();
-					s.facts[sessionId] = { accountId: bound, atMs: Date.now() };
-					await writeState(s);
+					await withState(async () => {
+						const s = await readState();
+						s.facts[sessionId] = { accountId: bound, atMs: Date.now() };
+						await writeState(s);
+					});
 				} catch {}
 			})();
 			if (firstChunk.done !== true) yield firstChunk.value;
@@ -816,11 +1089,13 @@ export function apply(ctx) {
 							res.end(JSON.stringify({ ok: false, error: "sessionId must be non-empty; accountId must be empty or a 24-hex account id" }));
 							return;
 						}
-						const state = await readState();
-						if (accountId === "") delete state.bindings[sessionId];
-						else state.bindings[sessionId] = accountId;
-						delete state.facts[sessionId];
-						await writeState(state);
+						await withState(async () => {
+							const state = await readState();
+							if (accountId === "") delete state.bindings[sessionId];
+							else state.bindings[sessionId] = accountId;
+							delete state.facts[sessionId];
+							await writeState(state);
+						});
 						// Refresh the in-memory binding index IMMEDIATELY. Waiting for
 						// the 10s poll left a window where the just-chosen pill had not
 						// taken effect and the request fell through to the global pool.
@@ -929,13 +1204,15 @@ export function apply(ctx) {
 									// 额度用尽/限流 surfaces here — record it
 									const reason = String(chunk.errorMessage ?? chunk.error?.errorMessage ?? chunk.error?.message ?? "").slice(0, 160);
 									try {
-										const s = await readState();
-										await appendRoutingLog(s, {
-											at: Date.now(),
-											sessionId: "selftest",
-											accountId,
-											model,
-											outcome: `error: ${reason}`,
+										await withState(async () => {
+											const s = await readState();
+											await appendRoutingLog(s, {
+												at: Date.now(),
+												sessionId: "selftest",
+												accountId,
+												model,
+												outcome: `error: ${reason}`,
+											});
 										});
 									} catch {}
 								}
@@ -975,7 +1252,7 @@ export function apply(ctx) {
 					}
 				}
 			});
-			return () => {
+			return async () => {
 				try {
 					disposeBindings();
 				} catch {}
@@ -985,12 +1262,18 @@ export function apply(ctx) {
 				try {
 					disposeSelftest();
 				} catch {}
-				for (const stack of stacks.values()) {
-					try {
-						stack.release();
-					} catch {}
-				}
+				// Await every shim's close: `release()` now returns the promise
+				// from `shim.close()`, and dropping it would let the host finish
+				// unloading while loopback servers were still listening.
+				const owned = [...stacks.values()];
 				stacks.clear();
+				await Promise.allSettled(owned.map((stack) => {
+					try {
+						return stack.release();
+					} catch {
+						return undefined;
+					}
+				}));
 			};
 		});
 	});

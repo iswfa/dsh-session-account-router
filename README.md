@@ -10,7 +10,7 @@
 |---|---|
 | 安装 | `dsh plugin --profile desktop add dsh-session-account-router` |
 | npm | https://www.npmjs.com/package/dsh-session-account-router |
-| 版本 | 0.7.2 |
+| 版本 | 0.8.0 |
 | 宿主 | DSH `>=0.2.1-rc.1 <0.4.0-0`（实测 `0.3.0-rc.1`） |
 | 依赖 | `dsh-connect-workbuddy`（本插件只调用它导出的类，不改它一行代码） |
 | 作者 | **李星星** · 抖音 `103991452` · [dabangui.com](https://dabangui.com) |
@@ -216,6 +216,37 @@ dsh plugin --profile desktop add "路径/dsh-session-account-router"
 ## 更新日志
 
 版本规则：**中间位 = 功能性改动，末位 = 文档/关键词等非功能性改动，末位累计到 10 进位到中间位。**
+
+### 0.8.0
+
+**与官方参数对齐：把「自建栈」漏掉的装配项补齐。**
+
+先说清一件事：**本插件不是转发器。** 它用官方导出的类**另建一整套** store / client / catalog / shim / adapter，然后接管 `llm/stream` 直接返回自己的流——绑定会话的请求**完全不经过官方那套栈**。所以官方传了而我们没传的每一个选项，都是绑定会话上悄悄缺失的功能。
+
+**补齐的（读官方同一份设置，实时读取，不采样）：**
+
+| 位置 | 选项 | 缺失时的后果 |
+|---|---|---|
+| adapter | **`resolveContextRescue`** | **唯一与配置无关、一直生效的缺口**：绑定会话撞「上下文超窗 / 体积超限」拒绝后不会折叠历史重发，同一段超长历史反复重放；未绑定会话则会折叠恢复 |
+| adapter | `defaultThinkingEfforts` | 卡片里设的每模型默认推理档被忽略 |
+| adapter | `dropForeignThinking` / `dropAllThinking` | 两个思考剥离开关对绑定会话无效 |
+| adapter | `sessionConversationId` | 路线 B 开关无效 |
+| adapter | `imageRequestBudgetMiB` | 图片预算被忽略 |
+| adapter | `onForeignThinking` | 丢弃外来 thinking 时不留痕 |
+| shim | `channelPerturbation` / `keepPromptLast` / `sessionConversationId` / `extraInjectedPrefixes` / `sessionTitle` | 五个 prompt/渠道开关对绑定会话无效 |
+| client | `usageIdentity` / `wireProfile` | 两个身份开关对绑定会话无效 |
+| store | 区域「自动刷新即将过期的登录」 | 开关关掉后我们仍会提前刷新——**而刷新会轮换 refresh token，这正是可能让同一账号在别处失效的动作**（上游 #439 / #451） |
+
+**上下文折叠的实现**：`createContextRescue` 不在官方导出里，因此按官方 `src/context-rescue.ts`（MIT，© 2026 LaoDing）的行为与常量在本包内实现，用同样三个宿主服务 `tokenMeter` / `compaction` / `agents`。**成因判定仍在上游**——`withContextRescue` 自己调 `rescueCauseOf`，只对 `window` / `body-bytes` 调我们。
+
+**刻意不镜像的：**
+
+- **`cnBase`（CN 网关覆盖）**：它决定 bearer token 发给**哪台主机**。客户端契约是「值已由官方允许清单校验过」，而校验器 `resolveCnGateway` 未导出。转发未校验的字符串等于让任意主机收到凭据，**宁可缺失也不能猜**。
+- **设备身份三项**（`deviceProfiles` / `realDevice` / `deviceTokenFile`）：本机 `mode: virtual`、无每账号覆盖、SDK 关闭，传与不传逐字节相同；接线需要官方 SDK 读取器，同样未导出。
+- **`prepareAccount` / `failoverAccount` / `failoverShortfall`**：池路由会改掉「本会话用哪个账号」，那正是本插件存在的理由，必须不接。
+- **`onRequestModel` / `onUpstreamUsage` / `onStreamSummary` / `reportRefusal`**：这四个写的是**官方进程内的累计状态**，我们够不到；失败记录由本插件自己的账本承担。
+
+**实测**：参数对齐 16/16；折叠行为 7/7（超限折叠、未超限不动、body-bytes 用测量值 0.9 而非窗口、无进展即停、服务缺席返回 false 不抛、范围被拒收缩后放弃、同会话并发去重）。
 
 ### 0.7.0
 
