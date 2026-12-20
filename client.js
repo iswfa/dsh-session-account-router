@@ -20,6 +20,13 @@ window.__ModuleLoader__.load({
     const BINDINGS_ROUTE = '/plugins/dsh-session-account-router/bindings';
     const ACCOUNTS_ROUTE = '/plugins/dsh-session-account-router/accounts';
 
+    /**
+     * The two routes this router serves. Mirrors the host half exactly: the
+     * provider id the model picker writes decides the region, never a guess.
+     */
+    const REGION_BY_PROVIDER = { workbuddy: 'cn', 'workbuddy-global': 'global' };
+    const REGION_LABEL = { cn: '国内', global: '国际' };
+
     const C = {
       border: 'var(--dsw-alias-border-l1)',
       text: 'var(--dsw-alias-label-primary)',
@@ -153,9 +160,9 @@ window.__ModuleLoader__.load({
       // actually in effect. `next` outranks `lastUsed` because a selection that has
       // landed but not been sent is still what the composer shows.
       //
-      // Only this router's own provider counts. The router intercepts
-      // `provider === "workbuddy"` (region cn) and nothing else, so selecting
-      // trae / doubao / workbuddy-global must draw nothing AND start no fetch loop.
+      // Both workbuddy routes count, and the provider also decides WHICH REGION
+      // the pill is about: `workbuddy` → cn, `workbuddy-global` → global. Any
+      // other provider (trae / doubao / …) draws nothing AND starts no fetch loop.
       //
       // Vision Router swaps the session to a `<provider>-vision` twin; strip
       // exactly ONE suffix so the twin maps back to its source route.
@@ -170,7 +177,11 @@ window.__ModuleLoader__.load({
         if (provider === '') return '';
         return provider.endsWith('-vision') ? provider.slice(0, -7) : provider;
       })();
-      const active = useProjection === null ? true : selectedProvider === 'workbuddy';
+      const region = REGION_BY_PROVIDER[selectedProvider];
+      // Hosts without the seat keep the old behaviour (cn) rather than hiding
+      // the pill everywhere.
+      const active = useProjection === null ? true : region !== undefined;
+      const scoped = region === undefined ? 'cn' : region;
       const [open, setOpen] = useState(false);
       const [tab, setTab] = useState('accounts'); // 'accounts' | 'log'
       const [accounts, setAccounts] = useState(null);
@@ -190,18 +201,22 @@ window.__ModuleLoader__.load({
       // drop that account from its roster until the host restarts.
       const loadAccounts = useCallback(async (withCredits) => {
         try {
-          const url = withCredits === true ? ACCOUNTS_ROUTE + '?credits=1' : ACCOUNTS_ROUTE;
+          const url = ACCOUNTS_ROUTE + '?region=' + scoped + (withCredits === true ? '&credits=1' : '');
           const res = await fetch(url, { credentials: 'same-origin' });
           const doc = res.ok ? await res.json() : null;
           if (doc !== null && doc.ok === true) {
             // A roster-only answer carries no credits; keep the last known
             // figure so the pill does not flicker to "—" between panel opens.
+            // Only within the SAME region: ids can coincide across realms
+            // (same uin) while the balances are unrelated.
             setAccounts((prev) => {
-              const known = new Map((Array.isArray(prev) ? prev : [])
+              const sameRegion = Array.isArray(prev) && prev.length > 0 && prev[0] && prev[0].region === scoped;
+              const known = new Map((sameRegion ? prev : [])
                 .filter((a) => a && a.credits !== undefined)
                 .map((a) => [a.id, a.credits]));
               return (Array.isArray(doc.accounts) ? doc.accounts : []).map((a) => ({
                 ...a,
+                region: scoped,
                 credits: a.credits !== undefined ? a.credits : known.get(a.id),
               }));
             });
@@ -215,7 +230,7 @@ window.__ModuleLoader__.load({
           setAccounts([]);
           setError(String(failure && failure.message || failure));
         }
-      }, []);
+      }, [scoped]);
 
       // binding for THIS session; re-read when session changes
       useEffect(() => {
@@ -227,7 +242,7 @@ window.__ModuleLoader__.load({
         let live = true;
         const read = async () => {
           try {
-            const res = await fetch(BINDINGS_ROUTE + '?sessionId=' + encodeURIComponent(sessionId), {
+            const res = await fetch(BINDINGS_ROUTE + '?region=' + scoped + '&sessionId=' + encodeURIComponent(sessionId), {
               credentials: 'same-origin',
             });
             const doc = res.ok ? await res.json() : null;
@@ -240,7 +255,7 @@ window.__ModuleLoader__.load({
         return () => {
           live = false;
         };
-      }, [sessionId, active]);
+      }, [sessionId, active, scoped]);
 
       // Roster poll. While the panel is OPEN we also refresh credits (the
       // official card does the same, and only then). While it is closed we read
@@ -257,7 +272,10 @@ window.__ModuleLoader__.load({
       const loadLog = useCallback(async () => {
         if (sessionId === '') return;
         try {
-          const res = await fetch(BINDINGS_ROUTE + '?sessionId=' + encodeURIComponent(sessionId) + '&log=1', {
+          // `region=all`: the ledger is a diagnostic for the whole install, so it
+          // shows both regions at once, each row labelled. The accounts tab stays
+          // scoped to the region the current model belongs to.
+          const res = await fetch(BINDINGS_ROUTE + '?region=all&sessionId=' + encodeURIComponent(sessionId) + '&log=1', {
             credentials: 'same-origin',
           });
           const doc = res.ok ? await res.json() : null;
@@ -274,6 +292,13 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!active) setOpen(false);
       }, [active]);
+
+      // Switching region switches the whole account list; drop the other
+      // region's rows immediately so the panel never shows a stale roster.
+      useEffect(() => {
+        setAccounts(null);
+        setBound(undefined);
+      }, [scoped]);
 
       // close on outside click / Escape
       useEffect(() => {
@@ -301,7 +326,7 @@ window.__ModuleLoader__.load({
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             credentials: 'same-origin',
-            body: JSON.stringify({ sessionId, accountId }),
+            body: JSON.stringify({ sessionId, accountId, region: scoped }),
           });
           const doc = await res.json().catch(() => null);
           if (!res.ok || doc === null || doc.ok !== true) {
@@ -332,7 +357,10 @@ window.__ModuleLoader__.load({
         : serving !== null ? shortName(serving.name) : 'WB';
       const shownCredits = shownId !== undefined ? creditsOf(shownId) : undefined;
       const shownFull = shownCredits !== undefined ? shown + ' · ' + shownCredits : shown;
-      const label = sessionId === '' ? null : (isBound ? '🔒 ' : '🌐 全局·') + shownFull;
+      // The region rides on the pill itself: with two routes live, "全局·" alone
+      // would be ambiguous (it means "follow the pool", not "the global region").
+      const regionTag = REGION_LABEL[scoped] + '·';
+      const label = sessionId === '' ? null : regionTag + (isBound ? '🔒 ' : '池·') + shownFull;
 
       // Another provider is selected: draw nothing. This seat is a `list`, so
       // returning null really removes the cell (unlike a `single` seat, where a
@@ -343,7 +371,7 @@ window.__ModuleLoader__.load({
         return h('span', {
           ref: rootRef,
           style: { fontSize: '11px', color: C.muted, padding: '0 6px', whiteSpace: 'nowrap' },
-        }, '🌐 WB');
+        }, regionTag + 'WB');
       }
 
       return h(
@@ -374,8 +402,13 @@ window.__ModuleLoader__.load({
           {
             role: 'listbox',
             style: {
-              position: 'fixed', bottom: '44px', left: '50%', marginLeft: '-280px',
-              zIndex: 90, width: '560px', padding: '12px', borderRadius: '12px',
+              // Widened for the region column. It is a fixed, centred overlay
+              // independent of the composer, and it closes on selection, so the
+              // extra width costs no permanent layout. `min()` clamps it on a
+              // narrow window instead of overflowing the viewport.
+              position: 'fixed', bottom: '44px', left: '50%', transform: 'translateX(-50%)',
+              zIndex: 90, width: 'min(700px, calc(100vw - 24px))',
+              padding: '12px', borderRadius: '12px',
               border: '1px solid ' + C.border, background: C.overlay,
               color: C.text, boxShadow: '0 8px 28px rgba(0,0,0,0.28)',
               maxHeight: '55vh', overflowY: 'auto', fontSize: '12px',
@@ -407,6 +440,14 @@ window.__ModuleLoader__.load({
                 padding: '1px 4px',
               },
             }, '账本'),
+            // Which region this panel is about. The accounts tab is scoped to the
+            // current model's route; the ledger deliberately spans both.
+            h('span', {
+              style: {
+                marginLeft: 'auto', fontSize: '10px', color: C.muted,
+                whiteSpace: 'nowrap', flex: '0 0 auto',
+              },
+            }, tab === 'log' ? '两区合并' : REGION_LABEL[scoped] + '版'),
           ),
           tab === 'log' ? null
           : accounts === null
@@ -468,6 +509,11 @@ window.__ModuleLoader__.load({
                   }
                   return rows.map((entry) => {
                     const id = String(entry.accountId || '');
+                    // The merged view can carry the SAME account id twice (one row
+                    // per region), so every React key and expand toggle must be
+                    // region-qualified or the two rows would share state.
+                    const rowRegion = entry.region === 'global' ? 'global' : 'cn';
+                    const rowKey = rowRegion + '|' + id;
                     const failures = Array.isArray(entry.failures) ? entry.failures : [];
                     const models = [];
                     for (const f of failures) {
@@ -475,8 +521,12 @@ window.__ModuleLoader__.load({
                       if (m !== '' && models.indexOf(m) === -1) models.push(m);
                     }
                     const multi = models.length > 1;
-                    const open = expanded[id] === true;
-                    const hit = accounts !== null ? accounts.find((r) => r.id === id) : undefined;
+                    const open = expanded[rowKey] === true;
+                    // Only borrow a display name from the roster when it is the
+                    // SAME region's roster; the other region's names are unrelated.
+                    const hit = accounts !== null && scoped === rowRegion
+                      ? accounts.find((r) => r.id === id)
+                      : undefined;
                     const accountShort = entry.accountName
                       ? shortName(entry.accountName)
                       : hit !== undefined ? shortName(hit.name) : id.slice(0, 8);
@@ -523,7 +573,7 @@ window.__ModuleLoader__.load({
                       );
                     };
 
-                    return h('div', { key: id, style: { display: 'flex', flexDirection: 'column', width: '100%' } },
+                    return h('div', { key: rowKey, style: { display: 'flex', flexDirection: 'column', width: '100%' } },
                       // 主行：账号名 + 模型（或模型数）+ 最新结果 + 时间 + 展开箭头
                       h('div', {
                         style: {
@@ -533,8 +583,18 @@ window.__ModuleLoader__.load({
                           borderBottom: multi && open ? 'none' : '1px solid ' + C.border,
                           cursor: multi ? 'pointer' : 'default',
                         },
-                        ...(multi ? { onClick: () => setExpanded((prev) => ({ ...prev, [id]: !open })) } : {}),
+                        ...(multi ? { onClick: () => setExpanded((prev) => ({ ...prev, [rowKey]: !open })) } : {}),
                       },
+                        // 区域：独立一列，放在最前。两区合并视图里这是唯一能分清
+                        // 「国内号」和「国际号」的字段——账号名和 id 都可能撞。
+                        h('span', {
+                          style: {
+                            flex: '0 0 34px', width: '34px', fontSize: '10px',
+                            color: rowRegion === 'global' ? C.brand : C.muted,
+                            whiteSpace: 'nowrap', overflow: 'hidden',
+                          },
+                          title: rowRegion === 'global' ? '国际版 workbuddy-global' : '国内版 workbuddy',
+                        }, REGION_LABEL[rowRegion]),
                         // 账号：固定上限、可缩、超出省略
                         h('span', {
                           style: {
@@ -566,7 +626,7 @@ window.__ModuleLoader__.load({
                         multi ? h('span', { style: { color: C.muted, flex: '0 0 auto', width: '10px', textAlign: 'center' } }, open ? '▾' : '▸') : null,
                       ),
                       // 展开后：每个模型一行
-                      multi && open ? failures.map((f, i) => h('div', { key: id + '|' + i }, line(f, true))) : null,
+                      multi && open ? failures.map((f, i) => h('div', { key: rowKey + '|' + i }, line(f, true))) : null,
                     );
                   });
             })()) : null,

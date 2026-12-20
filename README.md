@@ -10,7 +10,7 @@
 |---|---|
 | 安装 | `dsh plugin --profile desktop add dsh-session-account-router` |
 | npm | https://www.npmjs.com/package/dsh-session-account-router |
-| 版本 | 0.8.0 |
+| 版本 | 0.12.0 |
 | 宿主 | DSH `>=0.2.1-rc.1 <0.4.0-0`（实测 `0.3.0-rc.1`） |
 | 依赖 | `dsh-connect-workbuddy`（本插件只调用它导出的类，不改它一行代码） |
 | 作者 | **李星星** · 抖音 `103991452` · [dabangui.com](https://dabangui.com) |
@@ -216,6 +216,88 @@ dsh plugin --profile desktop add "路径/dsh-session-account-router"
 ## 更新日志
 
 版本规则：**中间位 = 功能性改动，末位 = 文档/关键词等非功能性改动，末位累计到 10 进位到中间位。**
+
+### 0.12.0
+
+**补发双区完整实现。** 0.9.0–0.11.0 的 README 已描述双区支持、图片修复与目录种子修复，但当时发布的包里 index.js 仍是单区旧版。本版把工作区里已完成的双区实现完整发布：REGIONS / PROVIDER_BY_REGION 精确映射、账本按区域分文件（session-accounts.cn.json / session-accounts.global.json）、栈缓存键带区域、provider id 按区域传（workbuddy / workbuddy-global），以及区域化的写入串行队列。现有 cn 账本无需迁移。
+
+### 0.11.0
+
+**目录种子不再「拿 cn 的形状套 global」：逐字段原样透传，缺失就保持缺失。**
+
+0.10.0 只修了图片那一个字段。但根因是**整个映射都在给缺失字段拍默认值**，而那些默认值是照 cn 的投影形状定的。实测两区字段覆盖率：
+
+| 字段 | cn | global |
+|---|---|---|
+| `creditMultiplier` | 22/22 | **0/37** |
+| `reasoning` | 22/22 | **0/37** |
+| `supportsImages` | 22/22 | **0/37** |
+| `promos` | 10/22 | **0/37** |
+
+**四个字段在 global 全部缺失，于是三个 invented 默认值在 37 行上全部生效：**
+
+- `creditMultiplier: 0` —— **付费孪生 `deepseek-v4.1-flash-sg` 被显示成 `x0.00`（看起来免费）**。上游 `workBuddyDisplayName` 的规则是「乘数缺失就保持裸名」，填 0 反而伪造了一个「免费」声明。
+- `supportsImages: false` —— 0.10.0 已修的图片问题。
+- `supportsToolCall: true` —— 上游 `parseUpstreamModel` 只在原始文档真的带 boolean 时才保留该字段，我们无条件填 true。
+
+**现在与上游同款规则：** 字段存在才带，类型不符就丢弃。`nativeContextWindow` / `creditMultiplier` / `supportsImages` / `reasoning` / `supportsToolCall` / `busyLevel` / `promos` 全部透传。
+
+**唯一推导的字段是 `multimodal`** —— 因为 `workBuddyModelInput` 读它，而 usage 投影不携带该区域的有效图片集，只能推导（平台标志 ∪ 上游文档模态，见 0.10.0）。
+
+**为什么 global 这么稀疏**：实测该区目录当前走的是**静态兜底** `FALLBACK_WORKBUDDY_MODELS_GLOBAL`，它本身只有 `id / name / contextWindow / maxTokens` 四个字段。**上游自己在 global 也没有 reasoning 与乘数**——所以稀疏是真实状态，不该被我们补成 cn 的样子。
+
+**实测 20/20**：缺失字段保持缺失、付费孪生显示裸名而非 x0.00、cn 全部字段原样保留（含 `x0.11` 显示）、平台 `false` 一票否决、helper 缺席时退回旧行为不抛。
+
+**同类嫌疑点已复查**：宿主与客户端里再无「cn 形状」硬编码，剩下的 `cn` 字面量只有区域常量与向后兼容的缺省值。
+
+### 0.10.0
+
+**修复国际版所有模型被误判为「不支持图片」。**
+
+**症状**：国际版会话带图片时被拒 —— `pi-ai model "deepseek-v4.1-flash" does not support image input`。
+
+**根因在我们这里。** 目录种子原来直接取 usage 投影的 `supportsImages`。但上游 `toWebModel` 在字段缺失时**整个丢掉它**，而国际版目录恰恰没有这个字段：实测 **cn 22/22 行带 `supportsImages: true`，global 0/37 行带这个字段**。于是我们把 37 个国际版模型全标成纯文本。
+
+**上游自己的判据是导出函数 `imageDefaultFor`**：平台 `supportsImages: false` 一票否决，否则看 `NATIVE_MODALITY_BY_MODEL_ID` 里记录的原生模态。实测它把 `deepseek-v4.1-flash` 判为 **multimodal**——即使没有 `supportsImages` 字段。
+
+**修法取并集，不是替换：**
+
+```
+multimodal = supportsImages === true || imageDefaultFor(model) === true
+```
+
+**并集在两个方向上都必要。** 只用 `imageDefaultFor` 会让 **cn 退步**：`glm-5.4` 在 cn 带 `supportsImages: true`，而它的 id 不在上游那张表里、`imageDefaultFor` 答 false——替换会剥掉 cn 本来就有的能力。上游的有效集本身也是「已保存 ∪ 厂商默认」的并集，这里与它同形。
+
+**实测（真实上游导出）**：`deepseek-v4.1-flash` / `glm-5.3-flash` / `hy4flash-free` / `hy4std` / `minimax-m3.1-flash` 在无字段时为 true；`gpt-6-sol` / `gemini-4-hydrogen` / `kimi-k3.1-pro` / `glm-5.4` / `hy3` 为 false（上游刻意不猜未记录的 id）；平台 `supportsImages: false` 一律否决。
+
+新增 `pickExport(name)`：按路径缓存读取上游命名导出，缺失时返回 undefined 让调用方退回旧行为，而不是让整个路由器挂掉。
+
+### 0.9.0
+
+**双区支持：国内版 `workbuddy` 与国际版 `workbuddy-global` 都能按会话绑定账号，账本分得清。**
+
+此前本插件只接管 `workbuddy`（cn），国际版请求直接放行给官方默认路径——既不路由也不记账。现在两区都接管。
+
+**区域从不猜测。** 请求侧取宿主自己的 `options.provider`；面板侧取模型选择器写入的 `modelSelection` 投影。`workbuddy` → cn，`workbuddy-global` → global，其它 provider 一律不画、不起请求。
+
+**账本按区域分文件，零迁移。** `session-accounts.cn.json` / `session-accounts.global.json`。**区域隐含在文件名里，所以 `bindings` / `facts` / `log` 的结构一个字都没改**，现有 cn 账本原样可用。这也与上游 `.workbuddy-pool.<region>.json` 的惯例一致。
+
+**一个会话可以同时记住两区各自的账号。** 绑定索引键是 `region\0sessionId`，切换模型区域不再顶掉另一区的绑定。
+
+**栈缓存键必须带区域。** `accountId = sha256("workbuddy\0"+uin)`，同一个人登录两区可能产生**同一个 id**，而两区的 vault 目录、目录、凭据都是分开的。只按 id 键会把国际版请求交给 cn 的栈——凭据错、目录错、账单落错区。
+
+**其余全部区域化：** provider id（`regionOfProvider` 是精确匹配，国际版必须传 `workbuddy-global`，否则会被错误打上 CN-only 的 `supportsMidConvoSystemMessages`）、模型目录种子（两区目录完全不同）、池探活文件、分区设置读取（含「自动刷新即将过期的登录」）、写队列（一区一条，互不阻塞）。
+
+**UI：**
+
+- 药丸标签带区域：`国内·🔒 账号 · 积分` / `国际·池·账号 · 积分`。原来的 `🌐 全局·` 改成 `池·`——「全局」在双区语境下会被误读成国际版，它实际的含义是「跟随账号池」。
+- **面板 560px → 700px**，并用 `min(700px, calc(100vw - 24px))` 钳制窄窗；居中从 `marginLeft` 改为 `transform`。它是固定居中浮层、选完即关，加宽不占永久布局。
+- **账本新增独立「区域」列**（34px，国际版用品牌色）。账本取 `region=all`，**两区合并显示**，每行标明来源；账号页仍只显示当前模型所属区域。
+- 跨区不串：行 key / 展开态按 `region|id` 隔离；不借用另一区的账号名；不继承另一区的积分（id 可能相同而余额无关）；切区立即清空列表。
+
+**实测**：门控与接线 30/30；分区隔离 15/15（同一 accountId 在两区互不覆盖、绑定各自独立、两区各 20 次并发共 40 次零丢失、缺省 region 落 cn）；宽度压测 23040 组合零破版，最窄情况下模型列仍有 303.5px 余量，视口 360px 也不溢出。
+
+**国际版已知坑（上游文档载明，非本插件缺陷）**：目录里有两个同名的 Deepseek-V4.1-Flash——`deepseek-v4.1-flash`（免费）与 **`deepseek-v4.1-flash-sg`（付费 x0.03）**，名称与能力字段逐字相同，只有乘数后缀能区分；零积分账号选到付费那个会得到 429 / `14018`，此时「额度已用尽」是正确的。国际版没有签到功能。
 
 ### 0.8.0
 

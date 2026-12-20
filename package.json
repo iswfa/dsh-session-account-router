@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-account-router",
-  "version": "0.8.0",
+  "version": "0.12.0",
   "type": "module",
   "description": "为 DeepSeek Harness 的每个会话固定一个 WorkBuddy 账号：会话之间互不干扰，绑定后该会话所有请求串行走同一账号，不随全局账号池排程漂移。依赖 dsh-connect-workbuddy，不修改它的任何代码。",
   "license": "MIT",

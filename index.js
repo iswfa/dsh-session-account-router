@@ -33,9 +33,28 @@ import { createRequire } from "node:module";
 // our module URL, so we resolve it the way the host does.
 const requireFromHere = createRequire(import.meta.url);
 
-const STATE_FILENAME = "session-accounts.cn.json";
 const STATE_VERSION = 2;
-const REGION = "cn";
+
+/**
+ * The two routes this router serves, keyed exactly as the official package keys
+ * them (`WORKBUDDY_PROVIDERS`). Region is never guessed: on the request path it
+ * comes from the host's own `options.provider`, and on the panel path from the
+ * `modelSelection` projection the model picker writes.
+ *
+ * WHY PER-REGION FILES rather than one ledger with a region column: the region
+ * is then implicit in the file name, so `bindings` / `facts` / `log` keep the
+ * EXACT schema they already have and an existing cn ledger needs no migration
+ * at all. It also matches the official convention (`.workbuddy-pool.<region>.json`).
+ */
+const REGIONS = ["cn", "global"];
+const PROVIDER_BY_REGION = { cn: "workbuddy", global: "workbuddy-global" };
+const REGION_BY_PROVIDER = { workbuddy: "cn", "workbuddy-global": "global" };
+/** Absent region means cn, so a client that predates dual-region keeps working. */
+const DEFAULT_REGION = "cn";
+
+const isRegion = (value) => value === "cn" || value === "global";
+const regionOfProvider = (provider) => REGION_BY_PROVIDER[provider];
+const stateFilename = (region) => `session-accounts.${region}.json`;
 /**
  * The provider id handed to the official adapter factory.
  *
@@ -53,7 +72,7 @@ const REGION = "cn";
  * registration. Per-account isolation lives in the `stacks` map key, not in
  * the provider id.
  */
-const ROUTED_PROVIDER = "workbuddy";
+const providerForRegion = (region) => PROVIDER_BY_REGION[region];
 
 /**
  * Deep copy of a settings value with every `{get(): T}` live reference replaced
@@ -80,8 +99,8 @@ function dshHome() {
 	return join(homedir(), ".dsh");
 }
 
-function statePath() {
-	return join(dshHome(), STATE_FILENAME);
+function statePath(region) {
+	return join(dshHome(), stateFilename(isRegion(region) ? region : DEFAULT_REGION));
 }
 
 /**
@@ -127,6 +146,36 @@ function workbuddyPath() {
 		}
 	} catch {}
 	return undefined;
+}
+
+/**
+ * Read one named export from the installed workbuddy package, or undefined.
+ *
+ * Cached per path: the module is already loaded by the host, so `require`
+ * returns the same instance and this costs one map lookup after the first call.
+ * Returns undefined rather than throwing when the package is absent or the
+ * export does not exist on this version — every caller has a documented
+ * fallback, because a missing helper must degrade to the old behaviour instead
+ * of taking the whole router down.
+ */
+const exportCache = new Map();
+function pickExport(name) {
+	const path = workbuddyPath();
+	if (path === undefined) return undefined;
+	let mod = exportCache.get(path);
+	if (mod === undefined) {
+		try {
+			mod = requireFromHere(path);
+		} catch {
+			mod = null;
+		}
+		exportCache.set(path, mod);
+	}
+	if (mod === null || mod === undefined) return undefined;
+	const direct = mod[name];
+	if (direct !== undefined) return direct;
+	const wrapped = mod.default;
+	return wrapped !== null && typeof wrapped === "object" ? wrapped[name] : undefined;
 }
 
 function emptyState() {
@@ -175,9 +224,9 @@ function coerceState(parsed) {
 	return { version: STATE_VERSION, updatedAtMs: typeof doc.updatedAtMs === "number" ? doc.updatedAtMs : 0, bindings, facts, log };
 }
 
-async function readState() {
+async function readState(region) {
 	try {
-		const state = coerceState(JSON.parse(await readFile(statePath(), "utf8")));
+		const state = coerceState(JSON.parse(await readFile(statePath(region), "utf8")));
 		return state ?? emptyState();
 	} catch {
 		return emptyState();
@@ -212,7 +261,8 @@ const LOG_LIMIT = 200;
  *   `{ accountId, accountName, atMs, failures: [{ modelId, outcome, atMs,
  *      retryAtMs, message, source }] }` with `failures` newest first.
  */
-async function readUpstreamFailures() {
+async function readUpstreamFailures(region) {
+	const scoped = isRegion(region) ? region : DEFAULT_REGION;
 	// (accountId, modelId) -> record
 	const byAccountModel = new Map();
 	const nameOf = new Map();
@@ -229,8 +279,8 @@ async function readUpstreamFailures() {
 		if (record.accountName !== "") nameOf.set(accountId, record.accountName);
 	};
 
-	// --- source 1: the official plugin's pool store ---
-	const path = join(dshHome(), `.workbuddy-pool.${REGION}.json`);
+	// --- source 1: the official plugin's pool store, THIS region only ---
+	const path = join(dshHome(), `.workbuddy-pool.${scoped}.json`);
 	let probes = {};
 	try {
 		const parsed = JSON.parse(await readFile(path, "utf8"));
@@ -255,8 +305,9 @@ async function readUpstreamFailures() {
 		});
 	}
 
-	// --- source 2: our own ledger (bound sessions never reach the official plugin) ---
-	const state = await readState();
+	// --- source 2: our own ledger for THIS region (bound sessions never reach
+	// the official plugin). Region is implicit in the file, so no row carries it.
+	const state = await readState(scoped);
 	for (const entry of Array.isArray(state.log) ? state.log : []) {
 		if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
 		const outcome = typeof entry.outcome === "string" ? entry.outcome : "";
@@ -295,6 +346,9 @@ async function readUpstreamFailures() {
 	for (const row of out) {
 		row.failures.sort((a, b) => b.atMs - a.atMs);
 		if (row.accountName === "" && nameOf.has(row.accountId)) row.accountName = nameOf.get(row.accountId);
+		// Tag the region on the way OUT so the panel can label a merged view.
+		// Storage stays region-implicit; only the wire shape carries it.
+		row.region = scoped;
 	}
 	out.sort((a, b) => b.atMs - a.atMs);
 	return out;
@@ -322,7 +376,7 @@ async function readUpstreamFailures() {
  * we declined". Returning the reason lets the caller log which of the two it
  * was, so the next occurrence is diagnosable from the log alone.
  */
-async function recordAccountFailure(accountId, failure) {
+async function recordAccountFailure(region, accountId, failure) {
 	if (typeof accountId !== "string" || accountId === "") return "skip:bad-account";
 	if (failure === null || typeof failure !== "object") return "skip:bad-failure";
 	const kind = typeof failure.kind === "string" ? failure.kind : "";
@@ -331,9 +385,9 @@ async function recordAccountFailure(accountId, failure) {
 	// but the guard keeps the ledger honest if a future shape does.
 	if (kind === "") return "skip:empty-kind";
 	if (kind === "ok") return "skip:ok";
-	return withState(async () => {
-		const state = await readState();
-		await appendRoutingLog(state, {
+	return withState(region, async () => {
+		const state = await readState(region);
+		await appendRoutingLog(region, state, {
 			at: Date.now(),
 			sessionId: "",
 			accountId,
@@ -350,8 +404,14 @@ async function recordAccountFailure(accountId, failure) {
 	});
 }
 
-/** Append one routing record to the ledger's bounded log. */
-async function appendRoutingLog(state, entry) {
+/**
+ * Append one routing record to THIS region's bounded log.
+ *
+ * Dedup stays account+model because the region is already implicit in the file:
+ * a cn row and a global row for the same account id live in different ledgers
+ * and can never clobber each other.
+ */
+async function appendRoutingLog(region, state, entry) {
 	const log = Array.isArray(state.log) ? state.log : [];
 	// Dedup key = accountId + model: a failing model keeps only its LATEST
 	// record, so the ledger is bounded by (accounts × models) instead of
@@ -366,11 +426,11 @@ async function appendRoutingLog(state, entry) {
 	log.push(entry);
 	while (log.length > LOG_LIMIT) log.shift();
 	state.log = log;
-	await writeState(state);
+	await writeState(region, state);
 }
 
-async function writeState(state) {
-	const path = statePath();
+async function writeState(region, state) {
+	const path = statePath(region);
 	const tmp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
 	await mkdir(dshHome(), { recursive: true });
 	await writeFile(tmp, `${JSON.stringify({ ...state, updatedAtMs: Date.now() }, null, 2)}\n`, "utf8");
@@ -390,12 +450,18 @@ async function writeState(state) {
  *
  * The queue chains on the previous task's SETTLEMENT, not its success, so one
  * failing write cannot wedge every later write.
+ *
+ * ONE QUEUE PER REGION. The two ledgers are separate files, so a global write
+ * must not wait behind a cn write (and vice versa) — but two writes to the SAME
+ * file still have to be strictly ordered.
  */
-let stateQueue = Promise.resolve();
-function withState(task) {
-	const run = stateQueue.then(task, task);
+const stateQueues = new Map();
+function withState(region, task) {
+	const key = isRegion(region) ? region : DEFAULT_REGION;
+	const prev = stateQueues.get(key) ?? Promise.resolve();
+	const run = prev.then(task, task);
 	// Keep the chain alive even when `task` rejects; callers still see the error.
-	stateQueue = run.then(() => undefined, () => undefined);
+	stateQueues.set(key, run.then(() => undefined, () => undefined));
 	return run;
 }
 
@@ -442,8 +508,6 @@ export function apply(ctx) {
 	// be reported the moment it happens instead of being reconstructed later.
 	const lastAffinityKey = new Map();
 
-	const providerIdFor = () => ROUTED_PROVIDER;
-
 	/**
 	 * The official plugin's LIVE settings, read the same way its own card reads
 	 * them: `settings.describe()` keyed by the Loader entry id, with every
@@ -472,10 +536,11 @@ export function apply(ctx) {
 			return {};
 		}
 	};
-	const regionConfig = (config) => {
+	const regionConfig = (config, region) => {
 		const regions = config.regions;
-		const region = regions !== null && typeof regions === "object" ? regions[REGION] : undefined;
-		return region !== null && typeof region === "object" ? region : {};
+		const scoped = isRegion(region) ? region : DEFAULT_REGION;
+		const row = regions !== null && typeof regions === "object" ? regions[scoped] : undefined;
+		return row !== null && typeof row === "object" ? row : {};
 	};
 
 	/**
@@ -593,27 +658,83 @@ export function apply(ctx) {
 	 * fallback (missing glm-5.3-flash / hy4flash etc.) and prepareCall fails
 	 * for any model the session actually uses.
 	 */
-	const seedCatalogFromMain = async (catalog) => {
+	const seedCatalogFromMain = async (catalog, region) => {
 		if (webPortRef.port === undefined) return false;
 		try {
-			const res = await fetch(`http://127.0.0.1:${webPortRef.port}/plugins/dsh-connect-workbuddy/usage?region=${REGION}&detail=fast`);
+			// The two regions have DIFFERENT directories (global carries gpt/gemini/
+			// grok rows and the paid `-sg` twin), so the seed must ask for the
+			// stack's own region or prepareCall fails on every global model.
+			const res = await fetch(`http://127.0.0.1:${webPortRef.port}/plugins/dsh-connect-workbuddy/usage?region=${region}&detail=fast`);
 			const doc = await res.json();
 			const models = Array.isArray(doc.models) ? doc.models : [];
 			if (models.length === 0) return false;
+			// Modality MUST be derived the way the official adapter derives it, not
+			// read off the usage projection's `supportsImages`.
+			//
+			// `toWebModel` DROPS `supportsImages` when the catalog entry lacks it,
+			// and the global catalog does lack it: measured 22/22 cn rows carry
+			// `supportsImages: true` while 0/37 global rows carry the field at all.
+			// Trusting it therefore marked EVERY global model text-only, and any
+			// image-bearing turn died with `pi-ai model "…" does not support image
+			// input` — including `deepseek-v4.1-flash`, which the official
+			// `NATIVE_MODALITY_BY_MODEL_ID` documents as `multimodal`.
+			//
+			// The official effective set is a UNION of the saved/platform flags and
+			// the vendor-verified defaults (`effectiveImageIds` = saved ∪ defaults,
+			// then `withImageSelection`). So we union too:
+			//
+			//   supportsImages === true   — what the platform/card already granted
+			//   imageDefaultFor(model)    — the documented native modality
+			//
+			// Union, not replacement, is required in BOTH directions. Replacement
+			// would regress cn: `glm-5.4` carries `supportsImages: true` there while
+			// `imageDefaultFor` answers false (its id is not in the documented table),
+			// so trusting the helper alone would strip a capability cn already had.
+			// A platform `supportsImages: false` still vetoes inside the helper.
+			const imageDefaultFor = pickExport("imageDefaultFor");
+			/**
+			 * PASS FIELDS THROUGH, PRESERVING ABSENCE.
+			 *
+			 * The previous mapping invented defaults for anything the projection
+			 * omitted (`creditMultiplier: 0`, `supportsImages: false`,
+			 * `supportsToolCall: true`). That silently assumed the CN projection's
+			 * shape applies to BOTH regions. Measured field coverage:
+			 *
+			 *   field              cn      global
+			 *   creditMultiplier   22/22   0/37
+			 *   reasoning          22/22   0/37
+			 *   supportsImages     22/22   0/37
+			 *   promos             10/22   0/37
+			 *
+			 * So every invented default fired on all 37 global rows. Two concrete
+			 * consequences: images were refused everywhere (fixed below), and the
+			 * PAID `deepseek-v4.1-flash-sg` twin displayed as `x0.00` — i.e. free —
+			 * because an absent multiplier became 0.
+			 *
+			 * Upstream's own `parseUpstreamModel` keeps a field only when the raw
+			 * document actually carries it (`typeof raw[...] === "boolean" ? … :
+			 * undefined`, then spread-if-present). This mirrors that rule, so a
+			 * region whose roster is the static fallback stays honestly sparse
+			 * instead of being padded with CN-shaped guesses.
+			 */
 			const entries = models.map((model) => ({
 				id: model.id,
 				name: model.name,
 				contextWindow: model.contextWindow,
-				nativeContextWindow: model.nativeContextWindow,
 				maxTokens: model.maxTokens,
-				creditMultiplier: typeof model.creditMultiplier === "number" ? model.creditMultiplier : 0,
-				supportsImages: model.supportsImages === true,
-				// workBuddyModelInput() reads `multimodal` (not supportsImages)
-				// to build the pi-ai `input` array — the main provider's model
-				// projection sets multimodal from supportsImages.
-				multimodal: model.supportsImages === true,
-				reasoning: model.reasoning,
-				supportsToolCall: model.supportsToolCall !== false,
+				...(model.nativeContextWindow === undefined ? {} : { nativeContextWindow: model.nativeContextWindow }),
+				...(typeof model.creditMultiplier === "number" ? { creditMultiplier: model.creditMultiplier } : {}),
+				...(model.supportsImages === undefined ? {} : { supportsImages: model.supportsImages }),
+				...(model.reasoning === undefined ? {} : { reasoning: model.reasoning }),
+				...(typeof model.supportsToolCall === "boolean" ? { supportsToolCall: model.supportsToolCall } : {}),
+				...(model.busyLevel === undefined ? {} : { busyLevel: model.busyLevel }),
+				...(model.promos === undefined ? {} : { promos: model.promos }),
+				// The ONE derived field. `workBuddyModelInput` reads `multimodal`,
+				// and the usage projection does not carry the region's effective
+				// image set — so it must be derived, not copied. Union of the
+				// platform flag and the documented native modality; see above.
+				multimodal: model.supportsImages === true
+					|| (imageDefaultFor !== undefined && imageDefaultFor(model) === true),
 			}));
 			catalog.set(entries, "derived");
 			return true;
@@ -627,7 +748,7 @@ export function apply(ctx) {
 	// The installed package resolves via createRequire from OUR module URL:
 	// pnpm's isolated layout doesn't put workbuddy in our package's dep graph,
 	// so a bare specifier fails. Resolve it the way the host does.
-	const buildStack = async (accountId) => {
+	const buildStack = async (region, accountId) => {
 		const entry = workbuddyPath();
 		const missingEntry = entry === undefined;
 		const workbuddy = missingEntry ? {} : requireFromHere(entry);
@@ -661,10 +782,10 @@ export function apply(ctx) {
 			);
 		}
 
-		const provider = providerIdFor(accountId);
+		const provider = providerForRegion(region);
 		let client;
 		const store = new WorkBuddyCredentialStore({
-			region: REGION,
+			region,
 			// Honour the region's «自动刷新即将过期的登录» switch. Upstream 5.41.0
 			// stopped refreshing still-valid credentials on EVERY use path when
 			// that switch is off; a store that refreshes regardless would keep
@@ -674,13 +795,13 @@ export function apply(ctx) {
 			// outcome, so a genuinely expired token still fails loudly instead of
 			// being sent upstream silently.
 			refresh: (credential) => {
-				const region = regionConfig(officialConfig());
-				if (region.refreshCredentials === false) return Promise.resolve(credential);
+				const scoped = regionConfig(officialConfig(), region);
+				if (scoped.refreshCredentials === false) return Promise.resolve(credential);
 				return client.refreshToken(credential);
 			},
 		});
 		client = new WorkBuddyUpstreamClient((message) => {
-			ctx.logger.warn(`dsh-session-account-router[${accountId.slice(0, 8)}]: ${message}`);
+			ctx.logger.warn(`dsh-session-account-router[${region}/${accountId.slice(0, 8)}]: ${message}`);
 		}, {
 			// MUST match the official plugin's default (`stableConversationId`
 			// defaults to true there). With this false/absent the shim takes the
@@ -715,8 +836,8 @@ export function apply(ctx) {
 			// is byte-identical to passing nothing. Wiring them would need the
 			// official SDK reader, which is also not exported.
 		});
-		const catalog = new WorkBuddyCatalog(REGION);
-		await seedCatalogFromMain(catalog);
+		const catalog = new WorkBuddyCatalog(region);
+		await seedCatalogFromMain(catalog, region);
 		const shim = createWorkBuddyShim({
 			store,
 			client,
@@ -745,12 +866,12 @@ export function apply(ctx) {
 				const status = failure && typeof failure === "object" && typeof failure.status === "number" ? failure.status : "?";
 				const model = failure && typeof failure === "object" && typeof failure.modelId === "string" ? failure.modelId : "?";
 				const who = typeof failedAccountId === "string" ? failedAccountId.slice(0, 8) : "?";
-				void recordAccountFailure(failedAccountId, failure)
+				void recordAccountFailure(region, failedAccountId, failure)
 					.then((result) => {
-						void appendListen(`failure-cb account=${who} kind=${kind} status=${status} model=${model} result=${result}`);
+						void appendListen(`failure-cb region=${region} account=${who} kind=${kind} status=${status} model=${model} result=${result}`);
 					})
 					.catch((error) => {
-						void appendListen(`failure-cb account=${who} kind=${kind} status=${status} model=${model} result=threw`);
+						void appendListen(`failure-cb region=${region} account=${who} kind=${kind} status=${status} model=${model} result=threw`);
 						ctx.logger.warn("dsh-session-account-router: recording an account failure failed", error);
 					});
 			},
@@ -768,15 +889,16 @@ export function apply(ctx) {
 					const key = deriveStableConversationId(body);
 					const short = key === void 0 ? "none" : String(key).slice(0, 8);
 					const bytes = Buffer.byteLength(body, "utf8");
-					const prev = lastAffinityKey.get(accountId);
-					lastAffinityKey.set(accountId, short);
+					const memoryKey = `${region}\u0000${accountId}`;
+					const prev = lastAffinityKey.get(memoryKey);
+					lastAffinityKey.set(memoryKey, short);
 					// A flip is the event we are hunting: the upstream keys its
 					// prompt cache by this value, so a change mid-conversation
 					// means the whole history is billed as new. Mark it loudly
 					// so `router-listener.log` alone answers the question.
 					const flipped = prev !== void 0 && prev !== short;
 					void appendListen(
-						`affinity account=${accountId.slice(0, 8)} key=${short} bodyBytes=${bytes} stable=1` +
+						`affinity region=${region} account=${accountId.slice(0, 8)} key=${short} bodyBytes=${bytes} stable=1` +
 						(flipped ? ` KEY-CHANGED from=${prev}` : ""),
 					);
 				} catch (error) {
@@ -797,13 +919,13 @@ export function apply(ctx) {
 			// folded its history after a confirmed overflow/oversize refusal.
 			resolveContextRescue: () => rescue,
 			imageRequestBudgetMiB: () => officialConfig().imageRequestBudgetMiB ?? 0,
-			defaultThinkingEfforts: () => regionConfig(officialConfig()).defaultThinkingEfforts ?? {},
+			defaultThinkingEfforts: () => regionConfig(officialConfig(), region).defaultThinkingEfforts ?? {},
 			dropForeignThinking: () => officialConfig().dropForeignThinking === true,
 			dropAllThinking: () => officialConfig().dropAllThinking === true,
 			sessionConversationId: () => officialConfig().sessionConversationId === true,
 			onForeignThinking: (blocks) => {
 				const count = Array.isArray(blocks) ? blocks.length : 0;
-				void appendListen(`foreign-thinking dropped=${count} account=${accountId.slice(0, 8)}`);
+				void appendListen(`foreign-thinking dropped=${count} region=${region} account=${accountId.slice(0, 8)}`);
 			},
 		});
 		const adapterInstance = adapter.adapter;
@@ -818,6 +940,7 @@ export function apply(ctx) {
 		// `stack.release()` for every stack it owns.
 		return {
 			provider,
+			region,
 			adapter: adapterInstance,
 			invalidate: adapter.invalidate,
 			store,
@@ -840,20 +963,138 @@ export function apply(ctx) {
 	// NOT a startup inject: that deadlocked host startup when web auth had
 	// not completed (attachments service absent until then).
 
-	const stackFor = async (accountId) => {
-		const existing = stacks.get(accountId);
+	/**
+	 * One stack per (region, account).
+	 *
+	 * The key MUST carry the region: `accountId` is `sha256("workbuddy\0"+uin)`,
+	 * so the same person signed into both regions can produce the SAME id in two
+	 * different vault directories. Keying by id alone would hand a global request
+	 * the cn stack — wrong credentials, wrong catalog, bill in the wrong region.
+	 */
+	const stackKey = (region, accountId) => `${region}\u0000${accountId}`;
+
+	/**
+	 * The host's dispatch projections, applied before we hand a request to our
+	 * own adapter.
+	 *
+	 * WHY THIS EXISTS. Taking over `llm/stream` and calling `call.stream()`
+	 * ourselves skips everything `next()` would have done. The host's own
+	 * dispatch runs, in order:
+	 *
+	 *   resolveCallWithInfo → projectFilesToText → projectImagesForTextModel
+	 *                       → projectToolUpdates
+	 *
+	 * Skipping them produced two real failures on bound sessions that the
+	 * official path did not have, on the SAME session and account:
+	 *   - `pi-ai tool update references undeclared tool "team_task_create"`
+	 *   - `pi-ai model "…" does not support image input`
+	 * Both are pi-ai refusing a transcript the host would have projected first.
+	 *
+	 * WHY THE TOOL PROJECTION IS ONE FILTER, NOT A STATE MACHINE.
+	 * `projectToolUpdates` branches on `modelInfo.toolUpdate`, which the host
+	 * derives in `conversationUpdates(model)`: it is set only when the model's
+	 * compat advertises `supportsMidConvoToolAdditions` (openai-completions) or
+	 * the responses-family equivalents. The official `toPiModel` sets ONLY
+	 * `supportsReasoningEffort` and `supportsMidConvoSystemMessages`, so for every
+	 * workbuddy model `toolUpdate` is undefined — and in that branch the host
+	 * does exactly `withoutDeveloperMessages(messages)` plus stripping
+	 * `deferLoading` from the tool list.
+	 *
+	 * That is a derived fact, not an assumption, so it is RE-CHECKED per request:
+	 * if a future upstream adds tool-addition support, `toolUpdate` stops being
+	 * undefined and this simplification no longer holds. We then leave the
+	 * transcript alone and log loudly rather than silently applying a stale rule.
+	 *
+	 * Behaviour mirrors DSH's own dispatch (see the host's `projectToolUpdates` /
+	 * `projectImagesForTextModel` / `projectFilesToText`). File handles use the
+	 * PUBLIC `llm.fileRequestText`, so their wording never drifts from the host's.
+	 */
+	const toolUpdateCapability = (model) => {
+		const compat = model?.compat;
+		if (compat === undefined || compat === null || compat.supportsMidConvoSystemMessages !== true) return undefined;
+		const api = model?.api;
+		if (api === "anthropic-messages" && compat.supportsMidConvoToolChanges === true) return "in-history";
+		if (api === "openai-completions" && compat.supportsMidConvoToolAdditions === true) return "addition-only";
+		if ((api === "openai-responses" || api === "azure-openai-responses" || api === "openai-codex-responses")
+			&& (compat.supportsAdditionalTools === true || compat.supportsToolSearch === true)) return "addition-only";
+		return undefined;
+	};
+	const hasBlock = (messages, type) => Array.isArray(messages)
+		&& messages.some((m) => Array.isArray(m?.content) && m.content.some((b) => b?.type === type));
+	const projectForDispatch = (options, model) => {
+		let messages = Array.isArray(options?.messages) ? options.messages : undefined;
+		let tools = Array.isArray(options?.tools) ? options.tools : undefined;
+		if (messages === undefined) return { messages, tools, changed: false };
+		let changed = false;
+
+		// ① file references → model-facing handles, via the host's own wording.
+		if (hasBlock(messages, "file")) {
+			const llm = ctx.get("llm");
+			const render = typeof llm?.fileRequestText === "function" ? (ref) => llm.fileRequestText(ref) : undefined;
+			if (render !== undefined) {
+				messages = messages.map((m) => {
+					if (!Array.isArray(m?.content)) return m;
+					let touched = false;
+					const content = m.content.map((b) => {
+						if (b?.type !== "file") return b;
+						touched = true;
+						return { type: "text", text: render(b.attachment) };
+					});
+					return touched ? { ...m, content } : m;
+				});
+				changed = true;
+			}
+		}
+
+		// ② images → placeholder when the model accepts text only.
+		const input = Array.isArray(model?.input) ? model.input : undefined;
+		if (input !== undefined && !input.includes("image") && hasBlock(messages, "image")) {
+			messages = messages.map((m) => {
+				if (!Array.isArray(m?.content)) return m;
+				let touched = false;
+				const content = m.content.map((b) => {
+					if (b?.type !== "image") return b;
+					touched = true;
+					const id = String(b.attachment?.attachmentId ?? "");
+					return { type: "text", text: `[image omitted because this model accepts text only; attachment sha256:${id.slice(7, 15)}]` };
+				});
+				return touched ? { ...m, content } : m;
+			});
+			changed = true;
+		}
+
+		// ③ tool-update blocks. Only the `toolUpdate === undefined` shape is
+		// reproduced; anything else is left untouched and reported.
+		const capability = toolUpdateCapability(model);
+		if (capability === undefined) {
+			const kept = messages.filter((m) => m?.role !== "developer");
+			if (kept.length !== messages.length) { messages = kept; changed = true; }
+			if (tools !== undefined && tools.some((t) => t?.deferLoading === true)) {
+				tools = tools.map(({ deferLoading: _deferLoading, ...rest }) => rest);
+				changed = true;
+			}
+		} else if (hasBlock(messages, "tool-addition") || hasBlock(messages, "tool-removal")) {
+			void appendListen(`projection-gap: model advertises toolUpdate=${capability}; developer tool blocks left unprojected`);
+			ctx.logger.warn("dsh-session-account-router: the model now advertises mid-conversation tool updates; this router's dispatch projection no longer covers that shape");
+		}
+
+		return { messages, tools, changed };
+	};
+	const stackFor = async (region, accountId) => {
+		const key = stackKey(region, accountId);
+		const existing = stacks.get(key);
 		if (existing !== undefined) return existing;
-		const inFlight = building.get(accountId);
+		const inFlight = building.get(key);
 		if (inFlight !== undefined) return inFlight;
-		const promise = buildStack(accountId).then((stack) => {
-			stacks.set(accountId, stack);
-			building.delete(accountId);
+		const promise = buildStack(region, accountId).then((stack) => {
+			stacks.set(key, stack);
+			building.delete(key);
 			return stack;
 		}).catch((error) => {
-			building.delete(accountId);
+			building.delete(key);
 			throw error;
 		});
-		building.set(accountId, promise);
+		building.set(key, promise);
 		return promise;
 	};
 
@@ -866,11 +1107,20 @@ export function apply(ctx) {
 			} catch {}
 		})();
 	};
+	/** `${region}\0${sessionId}` → accountId, for the SYNC llm/stream listener. */
 	const bindingIndex = new Map();
 	const refreshIndex = async () => {
 		try {
-			const state = await readState();
-			const next = new Map(Object.entries(state.bindings));
+			// Each region's ledger holds its own bindings, so one session can keep
+			// a cn account AND a global account at the same time; switching the
+			// model between regions no longer drops the other binding.
+			const next = new Map();
+			for (const region of REGIONS) {
+				const state = await readState(region);
+				for (const [sessionId, accountId] of Object.entries(state.bindings)) {
+					next.set(`${region}\u0000${sessionId}`, accountId);
+				}
+			}
 			bindingIndex.clear();
 			for (const [key, value] of next) bindingIndex.set(key, value);
 		} catch (error) {
@@ -884,13 +1134,17 @@ export function apply(ctx) {
 	/** Prebuild stacks for all bound accounts so the first bound request routes. */
 	const ensureStacks = async () => {
 		try {
-			const state = await readState();
-			const ids = [...new Set(Object.values(state.bindings))];
-			for (const accountId of ids) {
-				if (typeof accountId !== "string" || accountId === "" || stacks.has(accountId) || building.has(accountId)) continue;
-				void stackFor(accountId).catch((error) => {
-					ctx.logger.warn("dsh-session-account-router: stack build failed for " + accountId.slice(0, 8), error);
-				});
+			for (const region of REGIONS) {
+				const state = await readState(region);
+				const ids = [...new Set(Object.values(state.bindings))];
+				for (const accountId of ids) {
+					if (typeof accountId !== "string" || accountId === "") continue;
+					const key = stackKey(region, accountId);
+					if (stacks.has(key) || building.has(key)) continue;
+					void stackFor(region, accountId).catch((error) => {
+						ctx.logger.warn(`dsh-session-account-router: stack build failed for ${region}/${accountId.slice(0, 8)}`, error);
+					});
+				}
 			}
 		} catch (error) {
 			ctx.logger.warn("dsh-session-account-router: ensureStacks failed", error);
@@ -916,21 +1170,24 @@ export function apply(ctx) {
 			} catch {}
 		})();
 		const sessionId = typeof options?.sessionId === "string" ? options.sessionId : "";
-		if (sessionId === "" || options?.provider !== "workbuddy") return next();
-		const bound = bindingIndex.get(sessionId);
+		// Region comes from the host's own provider id — never guessed. Any other
+		// provider (trae / dumate / …) is none of our business.
+		const region = regionOfProvider(options?.provider);
+		if (sessionId === "" || region === undefined) return next();
+		const bound = bindingIndex.get(`${region}\u0000${sessionId}`);
 		if (bound === undefined || bound === "") {
-			void appendListen(`fallback: no binding for ${sessionId.slice(0, 16)}`);
+			void appendListen(`fallback: no binding for ${region}/${sessionId.slice(0, 16)}`);
 			return next();
 		}
 		// Resolve the bound account's stack. If it is still building because the
 		// user chose the pill and messaged immediately, AWAIT it inside the
 		// generator rather than falling back to the global pool — a silent pool
 		// fallback would bill a different account than the pill displays.
-		let stack = stacks.get(bound);
+		let stack = stacks.get(stackKey(region, bound));
 		const stackPromise = stack !== undefined
 			? Promise.resolve(stack)
-			: stackFor(bound).catch((error) => {
-				ctx.logger.warn("dsh-session-account-router: stack build failed for " + bound.slice(0, 8), error);
+			: stackFor(region, bound).catch((error) => {
+				ctx.logger.warn(`dsh-session-account-router: stack build failed for ${region}/${bound.slice(0, 8)}`, error);
 				return undefined;
 			});
 		const modelKey = typeof options?.model === "string" ? options.model : "";
@@ -951,10 +1208,10 @@ export function apply(ctx) {
 					const reason = String(error instanceof Error ? error.message : error).slice(0, 160);
 					ctx.logger.warn("dsh-session-account-router: prepareCall failed for " + modelKey, error);
 					try {
-						await withState(async () => {
-							const s = await readState();
+						await withState(region, async () => {
+							const s = await readState(region);
 							s.facts[sessionId] = { accountId: bound, atMs: Date.now(), lastError: reason };
-							await appendRoutingLog(s, {
+							await appendRoutingLog(region, s, {
 								at: Date.now(),
 								sessionId,
 								accountId: bound,
@@ -979,10 +1236,20 @@ export function apply(ctx) {
 			// the provider id. Never rewrite messages here: any per-request edit
 			// makes the prefix differ from the previous request, which invalidates
 			// the provider's prefix cache for the whole conversation.
+			// Apply the host's dispatch projections that `next()` would have run.
+			// Without them pi-ai refuses transcripts the official path accepts.
+			const projected = projectForDispatch(options, call?.model);
 			const requestOptions = {
 				...options,
 				provider: stack.provider,
+				...(projected.changed ? { messages: projected.messages } : {}),
+				...(projected.changed && projected.tools !== undefined ? { tools: projected.tools } : {}),
 			};
+			if (projected.changed) {
+				const before = Array.isArray(options?.messages) ? options.messages.length : 0;
+				const after = Array.isArray(projected.messages) ? projected.messages.length : 0;
+				void appendListen(`projected region=${region} account=${bound.slice(0, 8)} messages=${before}->${after}`);
+			}
 			// Drive the bound account's stream MANUALLY so we only commit the
 			// fact after the upstream ACCEPTS the request (first chunk).
 			const upstream = call.stream(requestOptions);
@@ -1015,10 +1282,10 @@ export function apply(ctx) {
 			// to surface limit/failure events. facts keeps "who served last".
 			void (async () => {
 				try {
-					await withState(async () => {
-						const s = await readState();
+					await withState(region, async () => {
+						const s = await readState(region);
 						s.facts[sessionId] = { accountId: bound, atMs: Date.now() };
-						await writeState(s);
+						await writeState(region, s);
 					});
 				} catch {}
 			})();
@@ -1066,14 +1333,24 @@ export function apply(ctx) {
 							const url = new URL(req.url ?? "/", "http://127.0.0.1");
 							const sessionId = (url.searchParams.get("sessionId") ?? "").trim();
 							const wantLog = url.searchParams.get("log") === "1";
-							const state = await readState();
+							// `region=all` is the panel's merged ledger view: it asks for
+							// both regions' failures at once, each row tagged with its own
+							// region. Binding/fact stay single-region because a pill is
+							// always about the region the session's model belongs to.
+							const asked = (url.searchParams.get("region") ?? "").trim();
+							const region = isRegion(asked) ? asked : DEFAULT_REGION;
+							const state = await readState(region);
 							const accountId = sessionId !== "" ? (state.bindings[sessionId] ?? "") : "";
 							const fact = sessionId !== "" ? (state.facts[sessionId] ?? null) : null;
 							// The panel shows what the UPSTREAM plugin recorded, not a
 							// second copy maintained here.
-							const failures = wantLog ? await readUpstreamFailures() : undefined;
+							const failures = wantLog
+								? (asked === "all"
+									? (await Promise.all(REGIONS.map((r) => readUpstreamFailures(r)))).flat().sort((a, b) => b.atMs - a.atMs)
+									: await readUpstreamFailures(region))
+								: undefined;
 							res.writeHead(200, { "Content-Type": "application/json" });
-							res.end(JSON.stringify({ ok: true, sessionId, accountId, fact, ...(wantLog ? { failures } : {}) }));
+							res.end(JSON.stringify({ ok: true, sessionId, region, accountId, fact, ...(wantLog ? { failures } : {}) }));
 							return;
 						}
 						if (req.method !== "POST") {
@@ -1084,17 +1361,19 @@ export function apply(ctx) {
 						const body = await readBody(req);
 						const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
 						const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+						const asked = typeof body.region === "string" ? body.region.trim() : "";
+						const region = isRegion(asked) ? asked : DEFAULT_REGION;
 						if (sessionId === "" || (accountId !== "" && !/^[0-9a-f]{24}$/.test(accountId))) {
 							res.writeHead(400, { "Content-Type": "application/json" });
 							res.end(JSON.stringify({ ok: false, error: "sessionId must be non-empty; accountId must be empty or a 24-hex account id" }));
 							return;
 						}
-						await withState(async () => {
-							const state = await readState();
+						await withState(region, async () => {
+							const state = await readState(region);
 							if (accountId === "") delete state.bindings[sessionId];
 							else state.bindings[sessionId] = accountId;
 							delete state.facts[sessionId];
-							await writeState(state);
+							await writeState(region, state);
 						});
 						// Refresh the in-memory binding index IMMEDIATELY. Waiting for
 						// the 10s poll left a window where the just-chosen pill had not
@@ -1103,10 +1382,10 @@ export function apply(ctx) {
 						// Prebuild the stack before returning so the first message after
 						// the click routes to the bound account instead of warming lazily.
 						if (accountId !== "") {
-							try { await stackFor(accountId); } catch {}
+							try { await stackFor(region, accountId); } catch {}
 						}
 						res.writeHead(200, { "Content-Type": "application/json" });
-						res.end(JSON.stringify({ ok: true, sessionId, accountId }));
+						res.end(JSON.stringify({ ok: true, sessionId, region, accountId }));
 					} catch (error) {
 						res.writeHead(500, { "Content-Type": "application/json" });
 						res.end(JSON.stringify({ ok: false, error: String(error instanceof Error ? error.message : error) }));
@@ -1133,12 +1412,15 @@ export function apply(ctx) {
 					if (!loopbackOk(req, res)) return;
 					try {
 						const wantCredits = /[?&]credits=1(?:&|$)/.test(String(req.url ?? ""));
+						const url = new URL(req.url ?? "/", "http://127.0.0.1");
+						const asked = (url.searchParams.get("region") ?? "").trim();
+						const region = isRegion(asked) ? asked : DEFAULT_REGION;
 						const port = webCtx.webServer.port ?? "0";
-						const res2 = await fetch(`http://127.0.0.1:${port}/plugins/dsh-connect-workbuddy/usage?region=${REGION}&detail=fast`);
+						const res2 = await fetch(`http://127.0.0.1:${port}/plugins/dsh-connect-workbuddy/usage?region=${region}&detail=fast`);
 						const doc = await res2.json();
 						let credits = null;
 						if (wantCredits) {
-							const creditsRes = await fetch(`http://127.0.0.1:${port}/plugins/dsh-connect-workbuddy/account-credits?region=${REGION}`);
+							const creditsRes = await fetch(`http://127.0.0.1:${port}/plugins/dsh-connect-workbuddy/account-credits?region=${region}`);
 							credits = creditsRes.ok ? await creditsRes.json() : null;
 						}
 						const creditMap = new Map((credits !== null && Array.isArray(credits.accounts) ? credits.accounts : []).map((a) => [a.id, a.credits]));
@@ -1149,7 +1431,7 @@ export function apply(ctx) {
 							selected: a.selected === true,
 						})) : [];
 						res.writeHead(200, { "Content-Type": "application/json" });
-						res.end(JSON.stringify({ ok: true, status: doc.status, accounts, servingId: doc.accountId, servingName: doc.accountName }));
+						res.end(JSON.stringify({ ok: true, region, status: doc.status, accounts, servingId: doc.accountId, servingName: doc.accountName }));
 					} catch (error) {
 						res.writeHead(500, { "Content-Type": "application/json" });
 						res.end(JSON.stringify({ ok: false, error: String(error instanceof Error ? error.message : error) }));
@@ -1169,12 +1451,14 @@ export function apply(ctx) {
 						const body = await readBody(req);
 						const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
 						const model = typeof body.model === "string" && body.model !== "" ? body.model : "hy4flash";
+						const askedRegion = typeof body.region === "string" ? body.region.trim() : "";
+						const region = isRegion(askedRegion) ? askedRegion : DEFAULT_REGION;
 						if (!/^[0-9a-f]{24}$/.test(accountId)) {
 							res.writeHead(400, { "Content-Type": "application/json" });
 							res.end(JSON.stringify({ ok: false, error: "accountId must be a 24-hex account id" }));
 							return;
 						}
-						const stack = await stackFor(accountId);
+						const stack = await stackFor(region, accountId);
 						const diag = {
 							adapterType: stack.adapter === null || stack.adapter === void 0 ? String(stack.adapter) : stack.adapter.constructor?.name ?? "unknown",
 							streamType: typeof stack.adapter?.stream,
@@ -1204,9 +1488,9 @@ export function apply(ctx) {
 									// 额度用尽/限流 surfaces here — record it
 									const reason = String(chunk.errorMessage ?? chunk.error?.errorMessage ?? chunk.error?.message ?? "").slice(0, 160);
 									try {
-										await withState(async () => {
-											const s = await readState();
-											await appendRoutingLog(s, {
+										await withState(region, async () => {
+											const s = await readState(region);
+											await appendRoutingLog(region, s, {
 												at: Date.now(),
 												sessionId: "selftest",
 												accountId,
