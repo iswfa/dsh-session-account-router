@@ -10,7 +10,7 @@
 |---|---|
 | 安装 | `dsh plugin --profile desktop add dsh-session-account-router` |
 | npm | https://www.npmjs.com/package/dsh-session-account-router |
-| 版本 | 0.12.0 |
+| 版本 | 0.12.1 |
 | 宿主 | DSH `>=0.2.1-rc.1 <0.4.0-0`（实测 `0.3.0-rc.1`） |
 | 依赖 | `dsh-connect-workbuddy`（本插件只调用它导出的类，不改它一行代码） |
 | 作者 | **李星星** · 抖音 `103991452` · [dabangui.com](https://dabangui.com) |
@@ -217,9 +217,58 @@ dsh plugin --profile desktop add "路径/dsh-session-account-router"
 
 版本规则：**中间位 = 功能性改动，末位 = 文档/关键词等非功能性改动，末位累计到 10 进位到中间位。**
 
+### 0.12.1
+
+文档：补写 0.12.0 实际一并发布、但当时条目漏记的**派发投影修复**（见下）。代码无改动。
+
 ### 0.12.0
 
 **补发双区完整实现。** 0.9.0–0.11.0 的 README 已描述双区支持、图片修复与目录种子修复，但当时发布的包里 index.js 仍是单区旧版。本版把工作区里已完成的双区实现完整发布：REGIONS / PROVIDER_BY_REGION 精确映射、账本按区域分文件（session-accounts.cn.json / session-accounts.global.json）、栈缓存键带区域、provider id 按区域传（workbuddy / workbuddy-global），以及区域化的写入串行队列。现有 cn 账本无需迁移。
+
+**同时修复：接管 `llm/stream` 时绕过了宿主的派发投影。**
+
+**症状**（同一会话、同一账号，官方路径正常、绑定路径失败）：
+
+- `pi-ai tool update references undeclared tool "team_task_create"`
+- `pi-ai model "…" does not support image input`
+
+**根因。** 宿主的正常派发在调 adapter 之前依次做四件事：
+
+```
+resolveCallWithInfo → projectFilesToText → projectImagesForTextModel → projectToolUpdates
+```
+
+本插件在 waterfall 里直接 `call.stream()` 短路，这四步全部跳过，于是 pi-ai 收到的是**未经投影的 transcript**，被它拒绝。两次报错都不是账号、凭据、体积或模型的问题。
+
+**为什么不能改成「让宿主自己派发」。** 核实过两条路都不可行：
+
+- `llm/stream` 的 `next()` **零参数**，且 loop 构造的请求**深冻结、改写即抛**，无法把改写后的 provider 传下去。
+- `agent/request` **显式禁止**改 provider/model：`agent/request proposed "X/Y" after step preparation fixed "A/B"`。
+
+**所以在本插件内补上投影，并尽量用宿主公开原语：**
+
+| 投影 | 做法 |
+|---|---|
+| **文件** | 文件块交给公开的 **`llm.fileRequestText(ref)`**，措辞永不与宿主漂移 |
+| **图片** | 模型 `input` 不含 `image` 时，图片块换成与宿主逐字一致的占位文本 |
+| **工具** | 滤掉 `role === "developer"` 的消息，并剥离 tools 的 `deferLoading` |
+
+**工具投影为什么只是一个 filter，而不是抄一套状态机**（源码链条，非假设）：
+
+```
+官方 toPiModel 的 compat 只设 supportsReasoningEffort / supportsMidConvoSystemMessages
+  → 宿主 conversationUpdates() 里 toolUpdate 恒为 undefined
+  → projectToolUpdates 走 undefined 分支
+  → 该分支只做 withoutDeveloperMessages(messages) + 剥 deferLoading
+```
+
+**这个推导每次请求重新判定，不写死。** 若将来上游给 compat 加了 `supportsMidConvoToolAdditions`，`toolUpdate` 不再为 undefined，本简化即失效——此时**不动 transcript**，改为写 `projection-gap` 日志并 `logger.warn`，宁可暴露缺口也不静默套用过期规则。
+
+**无改动时保持 `messages` 原引用**，不影响上游前缀缓存。
+
+**实测**：单元 20/20（developer 滤除、deferLoading 剥离、图片占位逐字一致、多模态模型图片保留、文件走公开原语、无改动保持原引用、未来能力变化时不静默、三种块混合一次全投）。真机：`projected messages=156→154`（正好对应会话里那两条 developer 消息）→ `affinity bodyBytes=137195` → **error 0 / failure-cb 0 / projection-gap 0**。
+
+**尚未真机覆盖**：图片与文件两个投影只有单元验证，实测那次请求未带附件。
 
 ### 0.11.0
 
