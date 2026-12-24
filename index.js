@@ -943,12 +943,46 @@ export function apply(ctx) {
 			region,
 			adapter: adapterInstance,
 			invalidate: adapter.invalidate,
+			// Kept so a later catalog refresh can re-seed THIS stack in place.
+			catalog,
 			store,
 			release: () => shim.close(),
 			keys: wbKeys,
 			missing,
 			preparedCalls: new Map(),
 		};
+	};
+
+	/**
+	 * Re-seed one stack's catalog from the official live directory.
+	 *
+	 * WHY. `seedCatalogFromMain` ran ONCE at build time and stacks are cached for
+	 * the process lifetime, so a model the vendor published later (measured:
+	 * `hy4.1-flash` / `hy4.1-flash-paid` appeared while the official roster grew
+	 * 22 → 26) was missing from every existing stack. `prepareCall` then failed
+	 * and the session saw «账号栈无法服务模型 …（栈未就绪）» while the official
+	 * provider served the same model fine.
+	 *
+	 * Clears the prepared-call cache and invalidates the adapter so the next
+	 * request rebuilds its model descriptor from the new roster.
+	 */
+	const reseedStack = async (stack, region) => {
+		const ok = await seedCatalogFromMain(stack.catalog, region);
+		if (!ok) return false;
+		stack.preparedCalls.clear();
+		try { stack.invalidate?.(); } catch {}
+		return true;
+	};
+
+	/** Re-seed every stack of one region (used by the host's catalog-change event). */
+	const reseedRegion = async (region) => {
+		let n = 0;
+		for (const [key, stack] of stacks) {
+			if (!key.startsWith(`${region}\u0000`)) continue;
+			if (await reseedStack(stack, region).catch(() => false)) n += 1;
+		}
+		if (n > 0) void appendListen(`catalog-refresh region=${region} stacks=${n}`);
+		return n;
 	};
 
 	const resolveAttachments = () => {
@@ -1155,6 +1189,26 @@ export function apply(ctx) {
 	ctx.effect(() => () => clearInterval(stackTimer));
 
 	/**
+	 * Follow the official provider's catalog changes.
+	 *
+	 * The host emits `llm/models-updated(provider)` whenever a route's advertised
+	 * models change. Without following it, a stack built before the vendor added
+	 * a model keeps a stale roster for the whole process lifetime — the measured
+	 * symptom was «账号栈无法服务模型 hy4.1-flash（栈未就绪）» while the official
+	 * provider listed and served that model.
+	 *
+	 * The prepareCall path also re-seeds on demand, so a missed event (or a host
+	 * that does not emit it) still recovers on the next request.
+	 */
+	ctx.on("llm/models-updated", (provider) => {
+		const region = regionOfProvider(provider);
+		if (region === undefined) return;
+		void reseedRegion(region).catch((error) => {
+			ctx.logger.warn("dsh-session-account-router: catalog refresh failed for " + region, error);
+		});
+	});
+
+	/**
 	 * The routing waterfall: SYNC listener. For a bound session, TAKE OVER the
 	 * request by returning the per-account stack's stream (the waterfall's
 	 * outermost listener return value IS the request's stream — bypassing the
@@ -1202,8 +1256,27 @@ export function apply(ctx) {
 				void appendListen(`error: ${failure}`);
 				throw new Error(failure);
 			}
-			if (modelKey !== "" && !stack.preparedCalls.has(modelKey)) {
-				stack.preparedCalls.set(modelKey, stack.adapter.prepareCall(stack.provider, modelKey, undefined).catch(async (error) => {
+		if (modelKey !== "" && !stack.preparedCalls.has(modelKey)) {
+				stack.preparedCalls.set(modelKey, (async () => {
+					try {
+						return await stack.adapter.prepareCall(stack.provider, modelKey, undefined);
+					} catch (error) {
+						// A model the vendor added AFTER this stack was built is absent
+						// from our seeded catalog, and prepareCall fails with a
+						// "stack not ready" style error even though the official
+						// provider already lists it. Re-seed from the official live
+						// directory and retry ONCE before giving up.
+						const reseeded = await reseedStack(stack, region).catch(() => false);
+						if (reseeded) {
+							try {
+								const retry = await stack.adapter.prepareCall(stack.provider, modelKey, undefined);
+								void appendListen(`reseed-ok region=${region} account=${bound.slice(0, 8)} model=${modelKey}`);
+								return retry;
+							} catch {}
+						}
+						throw error;
+					}
+				})().catch(async (error) => {
 					stack.preparedCalls.delete(modelKey);
 					const reason = String(error instanceof Error ? error.message : error).slice(0, 160);
 					ctx.logger.warn("dsh-session-account-router: prepareCall failed for " + modelKey, error);

@@ -10,7 +10,7 @@
 |---|---|
 | 安装 | `dsh plugin --profile desktop add dsh-session-account-router` |
 | npm | https://www.npmjs.com/package/dsh-session-account-router |
-| 版本 | 0.12.1 |
+| 版本 | 0.13.0 |
 | 宿主 | DSH `>=0.2.1-rc.1 <0.4.0-0`（实测 `0.3.0-rc.1`） |
 | 依赖 | `dsh-connect-workbuddy`（本插件只调用它导出的类，不改它一行代码） |
 | 作者 | **李星星** · 抖音 `103991452` · [dabangui.com](https://dabangui.com) |
@@ -216,6 +216,23 @@ dsh plugin --profile desktop add "路径/dsh-session-account-router"
 ## 更新日志
 
 版本规则：**中间位 = 功能性改动，末位 = 文档/关键词等非功能性改动，末位累计到 10 进位到中间位。**
+
+### 0.13.0
+
+**修复厂商新增模型后，绑定会话报「栈未就绪」。**
+
+**症状**：官方卡片已能显示并服务新模型（实测 `hy4.1-flash` / `hy4.1-flash-paid`，官方目录 22 → 26），但绑定该账号的会话报 `会话绑定的账号栈无法服务模型 hy4.1-flash（栈未就绪）`。
+
+**根因在我们这里。** `seedCatalogFromMain` 只在建栈时跑**一次**，而栈按进程生命周期缓存、`invalidate` 存了却从未调用。厂商后来发布的模型因此永远不在已有栈的目录里，`prepareCall` 失败。
+
+**两条修复，互为兜底：**
+
+1. **跟随宿主的目录变更事件** `llm/models-updated(provider)` → 按 provider 推区域 → 重新种子该区域全部栈，清 `preparedCalls` 并调 `adapter.invalidate()`。记 `catalog-refresh region=… stacks=N`。
+2. **`prepareCall` 失败时按需自愈**：重新种子一次并**只重试一次**；成功记 `reseed-ok region=… model=…`。重种子失败则**抛出原错误**，不吞、不做无谓重试。
+
+**为什么两条都要**：事件可能漏发或宿主不发；按需自愈覆盖那种情况，事件则让新模型在第一次请求前就位。
+
+**实测 17/17**：接线 10 项；新模型首次失败 → 重种子 → 重试成功（种子 1 次、prepare 2 次、缓存清空、invalidate 调用）；重种子失败时保留原错误且不重试。
 
 ### 0.12.1
 
