@@ -1,5 +1,7 @@
 # dsh-session-account-router
 
+🎁 [通过我的邀请链接下载注册 WorkBuddy 即可获取 2000 积分](https://www.workbuddy.cn/events/invite?inviteCode=ixzv7812t3)
+
 会话级账号路由：把某个 DSH 会话**固定**到 WorkBuddy 账号池里的**一个**账号——该会话此后所有请求都串行走这个账号，其余会话照旧跟随全局。
 
 **一句话：一个会话锁一个账号，互不串味。**
@@ -10,7 +12,7 @@
 |---|---|
 | 安装 | `dsh plugin --profile desktop add dsh-session-account-router` |
 | npm | https://www.npmjs.com/package/dsh-session-account-router |
-| 版本 | 0.13.0 |
+| 版本 | 0.13.1 |
 | 宿主 | DSH `>=0.2.1-rc.1 <0.4.0-0`（实测 `0.3.0-rc.1`） |
 | 依赖 | `dsh-connect-workbuddy`（本插件只调用它导出的类，不改它一行代码） |
 | 作者 | **李星星** · 抖音 `103991452` · [dabangui.com](https://dabangui.com) |
